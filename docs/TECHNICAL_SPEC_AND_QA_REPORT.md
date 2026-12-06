@@ -6,6 +6,8 @@
 
 **Phiên bản tài liệu:** Phase 1 (Pipeline) → Phase 2 (QA Hardening `AUD-01…09`) → **Phase 3 (Enhancement: mô hình 3D thực vật, đế địa chất, vòm trời, làm sạch UI/code `ENH-01…08`)**.
 
+**Tài liệu liên quan:** [Tổng kết Phase 3 (Walkthrough)](./WALKTHROUGH_PHASE3.md) · [Kế hoạch kiến trúc Phase 1](./IMPLEMENTATION_PLAN.md) · [Báo cáo Audit Phase 2](./QA_HARDENING_PLAN.md) · [Ảnh đề bài #15](./topic_15_requirement.png)
+
 ---
 
 ## 1. Kiến Trúc Tổng Thể & Cơ Sở Toán Học – Thuật Toán

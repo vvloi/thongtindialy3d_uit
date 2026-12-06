@@ -25,13 +25,19 @@ npm run dev
 ```
 Truy cập ứng dụng tại `http://127.0.0.1:5173`.
 
-### 3. Kiểm thử
+### 3. Kiểm thử & Tài liệu kiểm định (dành cho đồng đội verify)
 ```powershell
-cd backend;  .\.venv\Scripts\pytest.exe tests\test_pipeline.py -v   # 12 test backend
+cd backend;  .\.venv\Scripts\pytest.exe tests\test_pipeline.py -v   # 12 test backend + edge cases
+cd frontend; npx tsc --noEmit; npm run build                        # Build TypeScript + Vite
 cd frontend; npx playwright test --reporter=list                    # 18 test E2E (cần backend + frontend đang chạy)
 ```
 
-Tài liệu kỹ thuật và ảnh nghiệm thu: [docs/TECHNICAL_SPEC_AND_QA_REPORT.md](docs/TECHNICAL_SPEC_AND_QA_REPORT.md).
+Bộ hồ sơ tài liệu và minh chứng trong `docs/`:
+- [Hồ sơ Kỹ thuật & Báo cáo QA tổng hợp](docs/TECHNICAL_SPEC_AND_QA_REPORT.md)
+- [Tổng kết nâng cấp Phase 3 & ảnh minh chứng](docs/WALKTHROUGH_PHASE3.md)
+- [Kế hoạch kiến trúc ban đầu (Phase 1)](docs/IMPLEMENTATION_PLAN.md)
+- [Báo cáo Audit 9 lỗ hổng & Gia cố Edge-case (Phase 2)](docs/QA_HARDENING_PLAN.md)
+- [Ảnh đề bài #15](docs/topic_15_requirement.png) · Thư mục 23 ảnh chụp kiểm định: [docs/qa_screenshots/](docs/qa_screenshots/)
 
 ### Triển khai giao diện trên Vercel
 
