@@ -41,8 +41,8 @@ Bộ hồ sơ tài liệu và minh chứng trong `docs/`:
 
 ### Triển khai giao diện trên Vercel
 
-Chọn thư mục `frontend` làm Root Directory của dự án Vercel. Cấu hình biến môi trường build `VITE_API_ORIGIN` bằng địa chỉ gốc HTTPS của backend FastAPI (ví dụ `https://api.example.com`, không có `/api`), rồi triển khai lại. Khi không đặt biến này, giao diện gọi `/api` trên cùng origin; Vite chuyển tiếp các yêu cầu đó tới backend cục bộ trong chế độ phát triển.
+Chọn thư mục `frontend` làm Root Directory của dự án Vercel. Cấu hình biến môi trường build `VITE_API_ORIGIN` bằng URL HTTPS của backend FastAPI (ví dụ `https://forest-lidar-api.whitecoast-b60ef43a.malaysiawest.azurecontainerapps.io`, không có `/api`), rồi triển khai lại. Khi không đặt biến này, giao diện gọi `/api` trên cùng origin; Vite chuyển tiếp các yêu cầu đó tới backend cục bộ trong chế độ phát triển.
 
-Backend cần được chạy trên một dịch vụ hỗ trợ xử lý Python và lưu tệp bền vững. Backend hiện ghi dữ liệu tải lên và kết quả xử lý vào hệ thống tệp, nhận tệp tới 200 MB và có thể trả kết quả lớn hơn giới hạn payload mặc định của Vercel Functions, nên không thể triển khai nguyên trạng như một Function mà vẫn giữ đầy đủ chức năng.
+Backend đi kèm sẵn [backend/Dockerfile](backend/Dockerfile) (Python 3.10 + `libexpat1`/`libgomp1` cho `rasterio`, tự làm ấm cache `MixedConifer`, mở cổng `8000`) để chạy trên **Azure Container Apps** hoặc bất kỳ nền tảng Docker/VPS nào hỗ trợ lưu tệp bền vững. Backend hiện ghi dữ liệu tải lên và kết quả xử lý vào hệ thống tệp, nhận tệp tới 200 MB và trả payload JSON ~3.5–10 MB nên không thể triển khai nguyên trạng như một Vercel Serverless Function.
 
 Trên máy chủ backend, có thể đặt `LIDAR_DATA_DIR` tới thư mục lưu trữ bền vững có quyền ghi. Ứng dụng tạo các thư mục `raw` và `processed` tại đó và sao chép dữ liệu mẫu khi cần; các tệp đã tồn tại không bị ghi đè.
