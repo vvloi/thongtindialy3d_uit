@@ -294,7 +294,6 @@ class PostGISRepository(SpatialDatabaseRepository):
                             poly_wkt,
                             srid,
                             hull_wkt,
-                            hull_wkt,
                             srid,
                         )
                     )
@@ -309,8 +308,8 @@ class PostGISRepository(SpatialDatabaseRepository):
                             %s, %s, %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s,
                             %s, %s, %s, %s, %s,
-                            ST_GeomFromText(%s, %s),
-                            CASE WHEN %s IS NULL THEN NULL ELSE ST_GeomFromText(%s, %s) END
+                            ST_GeomFromText(%s::text, %s::int),
+                            ST_GeomFromText(%s::text, %s::int)
                         )
                         """,
                         tree_rows,
@@ -350,7 +349,7 @@ class PostGISRepository(SpatialDatabaseRepository):
                             agb_ton_ha, chm_p95, canopy_cover_pct, tree_count, cell_geom
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, ST_GeomFromText(%s, %s)
+                            %s, %s, %s, %s, ST_GeomFromText(%s::text, %s::int)
                         )
                         """,
                         grid_rows,
