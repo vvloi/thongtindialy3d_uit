@@ -8,3 +8,6 @@ data/processed
 tests
 *.tmp
 .git
+.env
+.env.*
+!.env.example
