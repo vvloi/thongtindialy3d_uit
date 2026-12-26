@@ -163,3 +163,39 @@ class SceneBundleResponse(BaseModel):
     trees: list[TreeFeature]
     biomass_grid: BiomassGrid
     exports: ExportFiles
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    storage_mode: Literal["file_store", "postgis+file_store"] = "file_store"
+    database_connected: bool = False
+
+
+class ProcessingRunRecord(BaseModel):
+    dataset_id: str
+    digest: str
+    grid_res: float
+    min_tree_height: float
+    biome: str
+    wood_density: float
+    tree_count: int
+    agb_ton_per_ha: float
+    aba_agb_ton_per_ha: float
+    total_carbon_ton: float
+    processing_time_ms: float
+    epsg: str
+    created_at: str
+
+
+class NearbyTreeRecord(BaseModel):
+    dataset_id: str
+    digest: str
+    tree_id: int
+    utm_x: float
+    utm_y: float
+    height_m: float
+    crown_diameter_m: float
+    dbh_cm: float
+    agb_kg: float
+    carbon_kg: float
+    distance_m: float

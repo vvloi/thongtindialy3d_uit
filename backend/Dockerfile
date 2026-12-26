@@ -12,13 +12,14 @@ RUN apt-get update \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -c "import fastapi, uvicorn, laspy, numpy, scipy, skimage, shapely, rasterio; print('DEPS_OK')"
+    && python -c "import fastapi, uvicorn, laspy, numpy, scipy, skimage, shapely, rasterio, psycopg, psycopg_pool; print('DEPS_OK')"
 
 COPY app ./app
+COPY db ./db
 COPY data/raw ./data/raw
 
 # Pre-warm default MixedConifer (conifer) cache for fast first page load
-RUN python -c "from app.pipeline.orchestrator import run_forest_pipeline; from app.schemas import ProcessRequest; b = run_forest_pipeline(ProcessRequest(dataset_id='mixed_conifer', biome='conifer', wood_density=0.45)); print('WARMED:', len(b.trees), 'trees')"
+RUN python -c "from app.dependencies import get_forest_service; from app.schemas import ProcessRequest; b = get_forest_service().run_pipeline(ProcessRequest(dataset_id='mixed_conifer', biome='conifer', wood_density=0.45)); print('WARMED:', len(b.trees), 'trees')"
 
 EXPOSE 8000
 

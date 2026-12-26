@@ -16,11 +16,21 @@ from fastapi.testclient import TestClient
 from shapely.geometry import Polygon
 
 from app.config import PROCESSED_DATA_DIR, RAW_DATA_DIR
+from app.dependencies import get_forest_service, reset_dependencies
 from app.main import app
 from app.pipeline.lidar_io import InvalidLidarDataError, ensure_ground_classification, load_and_clean_lidar
 from app.pipeline.orchestrator import run_forest_pipeline
 from app.pipeline.surface_models import build_dtm_dsm_chm
-from app.schemas import ProcessRequest
+from app.repositories.interfaces import SpatialDatabaseRepository
+from app.repositories.postgis_repo import build_crown_polygon_wkt, build_crown_polyhedral_wkt
+from app.schemas import (
+    DatasetInfo,
+    NearbyTreeRecord,
+    ProcessingRunRecord,
+    ProcessRequest,
+    SceneBundleResponse,
+)
+from app.services.forest_service import ForestPipelineService
 
 
 def _write_synthetic_las(
@@ -288,7 +298,9 @@ def test_11_constant_intensity_handling() -> None:
 
 def test_12_fastapi_end_to_end_and_all_6_exports() -> None:
     client = TestClient(app)
-    assert client.get("/api/health").json() == {"status": "ok"}
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["storage_mode"] in {"file_store", "postgis+file_store"}
 
     ds_ids = {d["id"] for d in client.get("/api/datasets").json()}
     assert {"mixed_conifer", "megaplot"}.issubset(ds_ids)
@@ -335,3 +347,143 @@ def test_12_fastapi_end_to_end_and_all_6_exports() -> None:
         assert r_up.json()["id"] == "custom_pytest_valid_upload"
     finally:
         uploaded_path.unlink(missing_ok=True)
+
+
+class _FakeSpatialDB(SpatialDatabaseRepository):
+    """In-memory stub verifying 3-layer dependency injection without a live Postgres server."""
+
+    def __init__(self) -> None:
+        self.saved: list[tuple[str, str, int]] = []
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    def initialize(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def ping(self) -> bool:
+        return True
+
+    def upsert_dataset(self, info: DatasetInfo, source_kind: str, license_note: str = "") -> None:
+        return None
+
+    def save_pipeline_run(
+        self,
+        bundle: SceneBundleResponse,
+        digest: str,
+        filename: str,
+        source_kind: str,
+        file_size_kb: float,
+    ) -> None:
+        self.saved.append((bundle.metadata.dataset_id, digest, len(bundle.trees)))
+
+    def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
+        return [
+            ProcessingRunRecord(
+                dataset_id=ds,
+                digest=dig,
+                grid_res=0.5,
+                min_tree_height=2.0,
+                biome="conifer",
+                wood_density=0.45,
+                tree_count=tc,
+                agb_ton_per_ha=218.74,
+                aba_agb_ton_per_ha=163.80,
+                total_carbon_ton=84.202,
+                processing_time_ms=100.0,
+                epsg="EPSG:32610",
+                created_at="2026-12-26T15:30:00+00:00",
+            )
+            for ds, dig, tc in self.saved
+        ]
+
+    def find_trees_nearby(
+        self,
+        dataset_id: str,
+        utm_x: float,
+        utm_y: float,
+        radius_m: float,
+        digest: str | None = None,
+        limit: int = 50,
+    ) -> list[NearbyTreeRecord]:
+        return [
+            NearbyTreeRecord(
+                dataset_id=dataset_id,
+                digest=digest or "60bf619cd0e5f03e",
+                tree_id=1,
+                utm_x=utm_x,
+                utm_y=utm_y,
+                height_m=32.01,
+                crown_diameter_m=11.03,
+                dbh_cm=64.12,
+                agb_kg=3961.41,
+                carbon_kg=1861.86,
+                distance_m=0.0,
+            )
+        ]
+
+
+def test_13_three_layer_file_store_postgis_endpoints_return_503() -> None:
+    reset_dependencies()
+    client = TestClient(app)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json() == {
+        "status": "ok",
+        "storage_mode": "file_store",
+        "database_connected": False,
+    }
+    assert client.get("/api/runs").status_code == 503
+    assert (
+        client.get("/api/trees/nearby?dataset_id=mixed_conifer&utm_x=481305&utm_y=3812966&radius_m=20").status_code
+        == 503
+    )
+
+
+def test_14_postgis_wkt_builders_and_di_override() -> None:
+    from app.dependencies import get_artifact_repository, get_dataset_repository
+
+    fake_db = _FakeSpatialDB()
+    svc = ForestPipelineService(
+        dataset_repo=get_dataset_repository(),
+        artifact_repo=get_artifact_repository(),
+        spatial_db_repo=fake_db,
+    )
+    bundle = svc.run_pipeline(
+        ProcessRequest(dataset_id="mixed_conifer", force_recompute=True)
+    )
+    assert len(fake_db.saved) == 1
+    assert fake_db.saved[0][2] == len(bundle.trees)
+
+    t1 = bundle.trees[0]
+    poly_wkt = build_crown_polygon_wkt(t1, bundle.metadata.origin_utm.x_center, bundle.metadata.origin_utm.y_center)
+    hull_wkt = build_crown_polyhedral_wkt(
+        t1,
+        bundle.metadata.origin_utm.x_center,
+        bundle.metadata.origin_utm.y_center,
+        bundle.metadata.origin_utm.z_base,
+    )
+    assert poly_wkt.startswith("POLYGON((") and poly_wkt.endswith("))")
+    assert hull_wkt is not None and hull_wkt.startswith("POLYHEDRALSURFACE Z (")
+
+    app.dependency_overrides[get_forest_service] = lambda: svc
+    try:
+        client = TestClient(app)
+        assert client.get("/api/health").json() == {
+            "status": "ok",
+            "storage_mode": "postgis+file_store",
+            "database_connected": True,
+        }
+        runs = client.get("/api/runs").json()
+        assert len(runs) == 1 and runs[0]["dataset_id"] == "mixed_conifer"
+        nearby = client.get(
+            "/api/trees/nearby?dataset_id=mixed_conifer&utm_x=481305&utm_y=3812966&radius_m=20"
+        ).json()
+        assert len(nearby) == 1 and nearby[0]["tree_id"] == 1
+    finally:
+        app.dependency_overrides.pop(get_forest_service, None)
+        reset_dependencies()
