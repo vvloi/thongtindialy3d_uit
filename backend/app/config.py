@@ -7,6 +7,13 @@ import shutil
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(BACKEND_DIR / ".env", override=False)
+except ImportError:
+    pass
+
 SAMPLE_DATA_DIR = BACKEND_DIR / "data" / "raw"
 DATA_DIR = Path(os.environ.get("LIDAR_DATA_DIR", str(BACKEND_DIR / "data")))
 RAW_DATA_DIR = DATA_DIR / "raw"
