@@ -166,8 +166,8 @@ class SceneBundleResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    status: Literal["ok"] = "ok"
-    storage_mode: Literal["file_store", "postgis+file_store"] = "file_store"
+    status: Literal["ok", "degraded"] = "ok"
+    storage_mode: Literal["postgis"] = "postgis"
     database_connected: bool = False
 
 

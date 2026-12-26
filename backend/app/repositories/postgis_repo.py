@@ -1,14 +1,25 @@
-"""PostgreSQL/PostGIS implementation of SpatialDatabaseRepository (psycopg3 + pool)."""
+"""Pure PostgreSQL/PostGIS implementation of ForestDatabaseRepository (psycopg3 + pool)."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 
-from app.config import POSTGIS_AUTO_INIT, POSTGIS_POOL_MAX, POSTGIS_POOL_MIN, POSTGIS_SCHEMA_PATH
+from app.config import (
+    BUILTIN_DATASETS,
+    BUILTIN_SEED_DIR,
+    POSTGIS_AUTO_INIT,
+    POSTGIS_AUTO_SEED,
+    POSTGIS_POOL_MAX,
+    POSTGIS_POOL_MIN,
+    POSTGIS_SCHEMA_PATH,
+)
 from app.repositories.interfaces import (
-    SpatialDatabaseRepository,
-    SpatialDatabaseUnavailableError,
+    DatabaseNotConfiguredError,
+    DatasetMeta,
+    ExportArtifactBlob,
+    ForestDatabaseRepository,
 )
 from app.schemas import (
     DatasetInfo,
@@ -73,48 +84,46 @@ def build_crown_polyhedral_wkt(
     return f"POLYHEDRALSURFACE Z ({', '.join(patches)})"
 
 
-class PostGISRepository(SpatialDatabaseRepository):
-    """Persists datasets, processing runs, trees (LoD 0/3), and ABA cells in PostGIS."""
+class PostGISRepository(ForestDatabaseRepository):
+    """Stores 100% of datasets, caches, GIS exports, and spatial geometries in PostgreSQL/PostGIS."""
 
     def __init__(
         self,
         database_url: str,
         schema_path: Path = POSTGIS_SCHEMA_PATH,
+        seed_dir: Path = BUILTIN_SEED_DIR,
         auto_init: bool = POSTGIS_AUTO_INIT,
+        auto_seed: bool = POSTGIS_AUTO_SEED,
         pool_min: int = POSTGIS_POOL_MIN,
         pool_max: int = POSTGIS_POOL_MAX,
     ) -> None:
         self._database_url = database_url
         self._schema_path = schema_path
+        self._seed_dir = seed_dir
         self._auto_init = auto_init
+        self._auto_seed = auto_seed
         self._pool_min = pool_min
         self._pool_max = pool_max
         self._pool = None
 
-    @property
-    def enabled(self) -> bool:
-        return bool(self._database_url)
-
     def _ensure_pool(self):
+        if not self._database_url:
+            raise DatabaseNotConfiguredError(
+                "DATABASE_URL is required (file store has been removed). Set it in backend/.env or Azure secrets."
+            )
         if self._pool is None:
-            try:
-                from psycopg_pool import ConnectionPool
-            except ImportError as exc:
-                raise SpatialDatabaseUnavailableError(
-                    "Thiếu thư viện psycopg_pool/psycopg. Hãy cài: pip install 'psycopg[binary]' psycopg_pool"
-                ) from exc
+            from psycopg_pool import ConnectionPool
+
             self._pool = ConnectionPool(
                 conninfo=self._database_url,
                 min_size=self._pool_min,
                 max_size=self._pool_max,
                 open=True,
-                timeout=5.0,
+                timeout=8.0,
             )
         return self._pool
 
     def initialize(self) -> None:
-        if not self.enabled:
-            return
         pool = self._ensure_pool()
         if self._auto_init and self._schema_path.is_file():
             ddl = self._schema_path.read_text(encoding="utf-8")
@@ -122,7 +131,58 @@ class PostGISRepository(SpatialDatabaseRepository):
                 with conn.cursor() as cur:
                     cur.execute(ddl)
                 conn.commit()
-            logger.info("Initialized PostGIS schema from %s", self._schema_path)
+            logger.info("Initialized PostGIS DB-only schema from %s", self._schema_path)
+
+    def seed_builtin_datasets(self) -> None:
+        """Seed read-only r-lidar/lidR built-in LAZ bytes once if missing in `datasets`."""
+        if not self._auto_seed or not self._seed_dir.is_dir():
+            return
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                for ds_id, meta in BUILTIN_DATASETS.items():
+                    cur.execute(
+                        "SELECT raw_bytes IS NOT NULL AND content_sha256 <> '' FROM datasets WHERE dataset_id = %s",
+                        (ds_id,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        continue
+                    seed_path = self._seed_dir / meta["filename"]
+                    if not seed_path.is_file():
+                        continue
+                    raw = seed_path.read_bytes()
+                    digest = hashlib.sha256(raw).hexdigest()[:16]
+                    size_kb = round(len(raw) / 1024.0, 1)
+                    cur.execute(
+                        """
+                        INSERT INTO datasets (
+                            dataset_id, display_name, filename, description,
+                            file_size_kb, source_kind, license_note, content_sha256, raw_bytes, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, 'builtin', %s, %s, %s, NOW())
+                        ON CONFLICT (dataset_id) DO UPDATE SET
+                            display_name = EXCLUDED.display_name,
+                            filename = EXCLUDED.filename,
+                            description = EXCLUDED.description,
+                            file_size_kb = EXCLUDED.file_size_kb,
+                            license_note = EXCLUDED.license_note,
+                            content_sha256 = EXCLUDED.content_sha256,
+                            raw_bytes = EXCLUDED.raw_bytes,
+                            updated_at = NOW()
+                        """,
+                        (
+                            ds_id,
+                            meta["name"],
+                            meta["filename"],
+                            meta["description"],
+                            size_kb,
+                            meta.get("license_note", "r-lidar/lidR sample (GPL-3)"),
+                            digest,
+                            raw,
+                        ),
+                    )
+                    logger.info("Seeded builtin dataset %s (%s KB) into PostgreSQL", ds_id, size_kb)
+            conn.commit()
 
     def close(self) -> None:
         if self._pool is not None:
@@ -130,8 +190,6 @@ class PostGISRepository(SpatialDatabaseRepository):
             self._pool = None
 
     def ping(self) -> bool:
-        if not self.enabled:
-            return False
         try:
             pool = self._ensure_pool()
             with pool.connection() as conn:
@@ -143,21 +201,93 @@ class PostGISRepository(SpatialDatabaseRepository):
             logger.warning("PostGIS ping failed: %s", exc)
             return False
 
-    def upsert_dataset(self, info: DatasetInfo, source_kind: str, license_note: str = "") -> None:
+    def list_datasets(self) -> list[DatasetInfo]:
         pool = self._ensure_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO datasets (dataset_id, display_name, filename, description, file_size_kb, source_kind, license_note, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                    SELECT dataset_id, display_name, description, filename, file_size_kb
+                    FROM datasets
+                    ORDER BY CASE source_kind WHEN 'builtin' THEN 0 ELSE 1 END,
+                             CASE dataset_id WHEN 'mixed_conifer' THEN 0 WHEN 'megaplot' THEN 1 ELSE 2 END,
+                             dataset_id ASC
+                    """
+                )
+                rows = cur.fetchall()
+        return [
+            DatasetInfo(
+                id=str(r[0]),
+                name=str(r[1]),
+                description=str(r[2]),
+                filename=str(r[3]),
+                file_size_kb=float(r[4]),
+            )
+            for r in rows
+        ]
+
+    def get_dataset_meta(self, dataset_id: str) -> DatasetMeta:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT dataset_id, display_name, filename, description,
+                           source_kind, file_size_kb, content_sha256
+                    FROM datasets
+                    WHERE dataset_id = %s
+                    """,
+                    (dataset_id,),
+                )
+                row = cur.fetchone()
+        if not row:
+            raise FileNotFoundError(f"Unknown dataset_id: {dataset_id}")
+        return DatasetMeta(
+            dataset_id=str(row[0]),
+            display_name=str(row[1]),
+            filename=str(row[2]),
+            description=str(row[3]),
+            source_kind=str(row[4]),
+            file_size_kb=float(row[5]),
+            content_sha256=str(row[6]).strip(),
+        )
+
+    def get_dataset_raw_bytes(self, dataset_id: str) -> bytes:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT raw_bytes FROM datasets WHERE dataset_id = %s",
+                    (dataset_id,),
+                )
+                row = cur.fetchone()
+        if not row or row[0] is None:
+            raise FileNotFoundError(f"Dataset binary not found in database: {dataset_id}")
+        return bytes(row[0])
+
+    def save_uploaded_dataset(
+        self,
+        info: DatasetInfo,
+        raw_bytes: bytes,
+        content_sha256: str,
+    ) -> DatasetInfo:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO datasets (
+                        dataset_id, display_name, filename, description,
+                        file_size_kb, source_kind, license_note, content_sha256, raw_bytes, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, 'upload', 'User uploaded', %s, %s, NOW())
                     ON CONFLICT (dataset_id) DO UPDATE SET
                         display_name = EXCLUDED.display_name,
                         filename = EXCLUDED.filename,
                         description = EXCLUDED.description,
                         file_size_kb = EXCLUDED.file_size_kb,
-                        source_kind = EXCLUDED.source_kind,
-                        license_note = COALESCE(NULLIF(EXCLUDED.license_note, ''), datasets.license_note),
+                        source_kind = 'upload',
+                        content_sha256 = EXCLUDED.content_sha256,
+                        raw_bytes = EXCLUDED.raw_bytes,
                         updated_at = NOW()
                     """,
                     (
@@ -166,52 +296,52 @@ class PostGISRepository(SpatialDatabaseRepository):
                         info.filename,
                         info.description,
                         info.file_size_kb,
-                        source_kind,
-                        license_note,
+                        content_sha256,
+                        raw_bytes,
                     ),
                 )
             conn.commit()
+        return info
 
-    def save_pipeline_run(
-        self,
-        bundle: SceneBundleResponse,
-        digest: str,
-        filename: str,
-        source_kind: str,
-        file_size_kb: float,
-    ) -> None:
+    def get_bundle_gz(self, dataset_id: str, digest: str) -> bytes | None:
         pool = self._ensure_pool()
-        meta = bundle.metadata
-        params = meta.params
-        summary = bundle.stand_summary
-        x_center = meta.origin_utm.x_center
-        y_center = meta.origin_utm.y_center
-        z_base_utm = meta.origin_utm.z_base
-        srid = _parse_srid(meta.origin_utm.epsg)
-        license_note = "r-lidar/lidR sample (GPL-3)" if source_kind == "builtin" else "User uploaded"
-
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO datasets (dataset_id, display_name, filename, description, file_size_kb, source_kind, license_note, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (dataset_id) DO UPDATE SET
-                        display_name = EXCLUDED.display_name,
-                        file_size_kb = EXCLUDED.file_size_kb,
-                        updated_at = NOW()
+                    SELECT pr.bundle_gz
+                    FROM processing_runs pr
+                    WHERE pr.dataset_id = %s
+                      AND pr.digest = %s
+                      AND pr.bundle_gz IS NOT NULL
+                      AND (SELECT COUNT(*) FROM export_artifacts ea WHERE ea.run_id = pr.run_id) >= 6
                     """,
-                    (
-                        meta.dataset_id,
-                        meta.dataset_name,
-                        filename,
-                        meta.dataset_name,
-                        file_size_kb,
-                        source_kind,
-                        license_note,
-                    ),
+                    (dataset_id, digest),
                 )
+                row = cur.fetchone()
+        if not row or row[0] is None:
+            return None
+        return bytes(row[0])
 
+    def save_pipeline_run(
+        self,
+        meta: DatasetMeta,
+        bundle: SceneBundleResponse,
+        digest: str,
+        bundle_gz: bytes,
+        export_blobs: dict[str, tuple[str, bytes]],
+    ) -> None:
+        pool = self._ensure_pool()
+        bmeta = bundle.metadata
+        params = bmeta.params
+        summary = bundle.stand_summary
+        x_center = bmeta.origin_utm.x_center
+        y_center = bmeta.origin_utm.y_center
+        z_base_utm = bmeta.origin_utm.z_base
+        srid = _parse_srid(bmeta.origin_utm.epsg)
+
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO processing_runs (
@@ -219,13 +349,13 @@ class PostGISRepository(SpatialDatabaseRepository):
                         max_render_points, epsg, origin_x_utm, origin_y_utm, z_base_utm,
                         area_ha, point_count_raw, point_count_clean, point_count_render,
                         tree_count, agb_ton_per_ha, aba_agb_ton_per_ha, total_carbon_ton,
-                        total_co2e_ton, processing_time_ms, bundle_rel_path
+                        total_co2e_ton, processing_time_ms, bundle_rel_path, bundle_gz
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s, %s, %s,
                         %s, %s, %s, %s,
-                        %s, %s, %s
+                        %s, %s, %s, %s
                     )
                     ON CONFLICT (dataset_id, digest) DO UPDATE SET
                         processing_time_ms = EXCLUDED.processing_time_ms,
@@ -234,6 +364,8 @@ class PostGISRepository(SpatialDatabaseRepository):
                         aba_agb_ton_per_ha = EXCLUDED.aba_agb_ton_per_ha,
                         total_carbon_ton = EXCLUDED.total_carbon_ton,
                         total_co2e_ton = EXCLUDED.total_co2e_ton,
+                        bundle_rel_path = EXCLUDED.bundle_rel_path,
+                        bundle_gz = EXCLUDED.bundle_gz,
                         created_at = NOW()
                     RETURNING run_id
                     """,
@@ -245,28 +377,29 @@ class PostGISRepository(SpatialDatabaseRepository):
                         params.biome,
                         params.wood_density,
                         params.max_render_points,
-                        meta.origin_utm.epsg,
+                        bmeta.origin_utm.epsg,
                         x_center,
                         y_center,
                         z_base_utm,
-                        meta.area_ha,
-                        meta.point_count_raw,
-                        meta.point_count_clean,
-                        meta.point_count_render,
+                        bmeta.area_ha,
+                        bmeta.point_count_raw,
+                        bmeta.point_count_clean,
+                        bmeta.point_count_render,
                         summary.tree_count,
                         summary.agb_ton_per_ha,
                         summary.aba_agb_ton_per_ha,
                         summary.total_carbon_ton,
                         summary.total_co2e_ton,
-                        meta.processing_time_ms,
-                        f"{meta.dataset_id}/{digest}/bundle.json",
+                        bmeta.processing_time_ms,
+                        f"pg://processing_runs/{meta.dataset_id}/{digest}",
+                        bundle_gz,
                     ),
                 )
                 run_id = int(cur.fetchone()[0])
 
-                # Refresh child geometries idempotently for this run_id
                 cur.execute("DELETE FROM forest_tree WHERE run_id = %s", (run_id,))
                 cur.execute("DELETE FROM biomass_grid_cell WHERE run_id = %s", (run_id,))
+                cur.execute("DELETE FROM export_artifacts WHERE run_id = %s", (run_id,))
 
                 tree_rows = []
                 for t in bundle.trees:
@@ -354,7 +487,47 @@ class PostGISRepository(SpatialDatabaseRepository):
                         """,
                         grid_rows,
                     )
+
+                artifact_rows = [
+                    (run_id, meta.dataset_id, digest, fname, media_type, len(content), content)
+                    for fname, (media_type, content) in export_blobs.items()
+                ]
+                if artifact_rows:
+                    cur.executemany(
+                        """
+                        INSERT INTO export_artifacts (
+                            run_id, dataset_id, digest, filename, media_type, size_bytes, content
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        artifact_rows,
+                    )
             conn.commit()
+
+    def get_export_artifact(
+        self,
+        dataset_id: str,
+        digest: str,
+        filename: str,
+    ) -> ExportArtifactBlob | None:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT filename, media_type, content
+                    FROM export_artifacts
+                    WHERE dataset_id = %s AND digest = %s AND filename = %s
+                    """,
+                    (dataset_id, digest, filename),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        return ExportArtifactBlob(
+            filename=str(row[0]),
+            media_type=str(row[1]),
+            content=bytes(row[2]),
+        )
 
     def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
         pool = self._ensure_pool()
@@ -378,7 +551,7 @@ class PostGISRepository(SpatialDatabaseRepository):
 
         return [
             ProcessingRunRecord(
-                dataset_id=r[0],
+                dataset_id=str(r[0]),
                 digest=str(r[1]).strip(),
                 grid_res=float(r[2]),
                 min_tree_height=float(r[3]),

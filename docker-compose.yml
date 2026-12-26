@@ -1,5 +1,5 @@
 # Docker Compose stack for local development or self-hosted Azure VM (Managed Disk ext4).
-# NOTE: Do NOT mount PGDATA on SMB/Azure Files inside Azure Container Apps.
+# Runtime storage is 100% PostgreSQL/PostGIS (zero runtime file store volume needed).
 services:
   postgis:
     image: postgis/postgis:16-3.4
@@ -30,15 +30,13 @@ services:
       postgis:
         condition: service_healthy
     environment:
-      LIDAR_DATA_DIR: /data
       DATABASE_URL: postgresql://${POSTGRES_USER:-forest}:${POSTGRES_PASSWORD:-forest_dev_pw}@postgis:5432/${POSTGRES_DB:-forest_lidar}
       POSTGIS_AUTO_INIT: "true"
-      POSTGIS_REQUIRED: "false"
+      POSTGIS_AUTO_SEED: "true"
+      POSTGIS_POOL_MIN: "1"
+      POSTGIS_POOL_MAX: "4"
     ports:
       - "${API_PORT:-8000}:8000"
-    volumes:
-      - lidar_data:/data
 
 volumes:
   pgdata:
-  lidar_data:

@@ -1,26 +1,20 @@
-"""Forest LiDAR pipeline orchestration service with digest cache and optional PostGIS sync."""
+"""Forest LiDAR pipeline orchestration service backed 100% by PostgreSQL/PostGIS."""
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
-import logging
 import time
-from pathlib import Path
 import numpy as np
 
-from app.config import POSTGIS_REQUIRED
 from app.pipeline.biomass_estimator import estimate_forest_biomass
-from app.pipeline.gis_exporter import export_gis_artifacts
-from app.pipeline.lidar_io import load_and_clean_lidar
+from app.pipeline.gis_exporter import export_gis_artifacts_bytes
+from app.pipeline.lidar_io import load_and_clean_lidar_bytes
 from app.pipeline.lod_builder import generate_tree_lods
 from app.pipeline.surface_models import build_dtm_dsm_chm
 from app.pipeline.tree_segmentation import segment_individual_trees
-from app.repositories.interfaces import (
-    ArtifactRepository,
-    DatasetRepository,
-    SpatialDatabaseRepository,
-)
+from app.repositories.interfaces import DatasetMeta, ForestDatabaseRepository
 from app.schemas import (
     BoundsLocal,
     HealthResponse,
@@ -35,70 +29,33 @@ from app.schemas import (
     TreeFeature,
 )
 
-logger = logging.getLogger(__name__)
-
 
 class ForestPipelineService:
-    """Application service coordinating LiDAR compute kernel, artifact cache, and PostGIS."""
+    """Runs LiDAR compute kernel strictly in memory and caches/persists everything in PostGIS."""
 
-    def __init__(
-        self,
-        dataset_repo: DatasetRepository,
-        artifact_repo: ArtifactRepository,
-        spatial_db_repo: SpatialDatabaseRepository,
-        postgis_required: bool = POSTGIS_REQUIRED,
-    ) -> None:
-        self._dataset_repo = dataset_repo
-        self._artifact_repo = artifact_repo
-        self._spatial_db_repo = spatial_db_repo
-        self._postgis_required = postgis_required
+    def __init__(self, db_repo: ForestDatabaseRepository) -> None:
+        self._db_repo = db_repo
 
     @staticmethod
-    def compute_cache_digest(dataset_id: str, las_path: Path, req: ProcessRequest) -> str:
-        stat = las_path.stat()
+    def compute_cache_digest(meta: DatasetMeta, req: ProcessRequest) -> str:
         payload = (
-            f"{dataset_id}|{stat.st_size}|{stat.st_mtime_ns}|"
+            f"{meta.dataset_id}|{meta.content_sha256}|"
             f"{req.grid_res}|{req.min_tree_height}|{req.biome}|"
             f"{req.wood_density}|{req.max_render_points}"
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    def _sync_to_postgis(
+    def _compute_and_persist(
         self,
-        bundle: SceneBundleResponse,
+        meta: DatasetMeta,
         digest: str,
-        filename: str,
-        source_kind: str,
-        file_size_kb: float,
-    ) -> None:
-        if not self._spatial_db_repo.enabled:
-            return
-        try:
-            self._spatial_db_repo.save_pipeline_run(
-                bundle=bundle,
-                digest=digest,
-                filename=filename,
-                source_kind=source_kind,
-                file_size_kb=file_size_kb,
-            )
-        except Exception as exc:
-            if self._postgis_required:
-                raise
-            logger.warning("PostGIS sync skipped after error (file_store still valid): %s", exc)
-
-    def run_pipeline(self, req: ProcessRequest) -> SceneBundleResponse:
-        ds = self._dataset_repo.resolve(req.dataset_id)
-        digest = self.compute_cache_digest(req.dataset_id, ds.path, req)
-
-        if not req.force_recompute and self._artifact_repo.has_complete_cache(req.dataset_id, digest):
-            cached_text = self._artifact_repo.read_bundle_json(req.dataset_id, digest)
-            return SceneBundleResponse.model_validate(json.loads(cached_text))
-
-        out_dir = self._artifact_repo.get_run_dir(req.dataset_id, digest)
+        req: ProcessRequest,
+    ) -> tuple[SceneBundleResponse, str]:
+        raw_bytes = self._db_repo.get_dataset_raw_bytes(meta.dataset_id)
         t0 = time.perf_counter()
 
-        # 1. Load & clean LiDAR point cloud
-        cloud = load_and_clean_lidar(ds.path)
+        # 1. Decode & clean LiDAR point cloud strictly in memory
+        cloud = load_and_clean_lidar_bytes(raw_bytes, source_name=meta.filename)
 
         # 2. Interpolate DTM, Pit-free DSM, CHM & normalize point heights
         surfaces = build_dtm_dsm_chm(
@@ -159,9 +116,8 @@ class ForestPipelineService:
                 )
             )
 
-        # 6. Export standard GIS artifacts (.tif, .geojson, .csv) isolated by digest
-        exports = export_gis_artifacts(
-            out_dir=out_dir,
+        # 6. Serialize 6 standard GIS artifacts in memory for DB `export_artifacts` table
+        exports, export_blobs = export_gis_artifacts_bytes(
             surfaces=surfaces,
             trees=tree_features,
             biomass_grid=biomass_out.biomass_grid,
@@ -195,8 +151,8 @@ class ForestPipelineService:
 
         bundle = SceneBundleResponse(
             metadata=SceneMetadata(
-                dataset_id=req.dataset_id,
-                dataset_name=ds.display_name,
+                dataset_id=meta.dataset_id,
+                dataset_name=meta.display_name,
                 origin_utm=OriginUTM(
                     x_center=round(cloud.x_center, 3),
                     y_center=round(cloud.y_center, 3),
@@ -243,35 +199,52 @@ class ForestPipelineService:
         )
 
         json_text = bundle.model_dump_json()
-        self._artifact_repo.write_bundle_json(req.dataset_id, digest, json_text)
+        bundle_gz = gzip.compress(json_text.encode("utf-8"), compresslevel=6)
+        self._db_repo.save_pipeline_run(
+            meta=meta,
+            bundle=bundle,
+            digest=digest,
+            bundle_gz=bundle_gz,
+            export_blobs=export_blobs,
+        )
+        return bundle, json_text
 
-        file_size_kb = round(ds.path.stat().st_size / 1024.0, 1)
-        self._sync_to_postgis(bundle, digest, ds.path.name, ds.source_kind, file_size_kb)
+    def run_pipeline(self, req: ProcessRequest) -> SceneBundleResponse:
+        meta = self._db_repo.get_dataset_meta(req.dataset_id)
+        digest = self.compute_cache_digest(meta, req)
+
+        if not req.force_recompute:
+            cached_gz = self._db_repo.get_bundle_gz(meta.dataset_id, digest)
+            if cached_gz is not None:
+                cached_text = gzip.decompress(cached_gz).decode("utf-8")
+                return SceneBundleResponse.model_validate(json.loads(cached_text))
+
+        bundle, _ = self._compute_and_persist(meta, digest, req)
         return bundle
 
     def run_pipeline_json(self, req: ProcessRequest) -> str:
-        """Fast-path returning pre-serialized JSON string without double Pydantic round-trip."""
-        ds = self._dataset_repo.resolve(req.dataset_id)
-        digest = self.compute_cache_digest(req.dataset_id, ds.path, req)
-        if not req.force_recompute and self._artifact_repo.has_complete_cache(req.dataset_id, digest):
-            return self._artifact_repo.read_bundle_json(req.dataset_id, digest)
-        bundle = self.run_pipeline(req)
-        if self._artifact_repo.has_complete_cache(req.dataset_id, digest):
-            return self._artifact_repo.read_bundle_json(req.dataset_id, digest)
-        return bundle.model_dump_json()
+        """Fast-path returning pre-serialized JSON directly from PostgreSQL `bundle_gz` cache."""
+        meta = self._db_repo.get_dataset_meta(req.dataset_id)
+        digest = self.compute_cache_digest(meta, req)
+
+        if not req.force_recompute:
+            cached_gz = self._db_repo.get_bundle_gz(meta.dataset_id, digest)
+            if cached_gz is not None:
+                return gzip.decompress(cached_gz).decode("utf-8")
+
+        _, json_text = self._compute_and_persist(meta, digest, req)
+        return json_text
 
     def get_health_status(self) -> HealthResponse:
-        if not self._spatial_db_repo.enabled:
-            return HealthResponse(status="ok", storage_mode="file_store", database_connected=False)
-        connected = self._spatial_db_repo.ping()
+        connected = self._db_repo.ping()
         return HealthResponse(
-            status="ok",
-            storage_mode="postgis+file_store",
+            status="ok" if connected else "degraded",
+            storage_mode="postgis",
             database_connected=connected,
         )
 
     def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
-        return self._spatial_db_repo.list_runs(dataset_id=dataset_id, limit=limit)
+        return self._db_repo.list_runs(dataset_id=dataset_id, limit=limit)
 
     def find_trees_nearby(
         self,
@@ -282,7 +255,7 @@ class ForestPipelineService:
         digest: str | None = None,
         limit: int = 50,
     ) -> list[NearbyTreeRecord]:
-        return self._spatial_db_repo.find_trees_nearby(
+        return self._db_repo.find_trees_nearby(
             dataset_id=dataset_id,
             utm_x=utm_x,
             utm_y=utm_y,

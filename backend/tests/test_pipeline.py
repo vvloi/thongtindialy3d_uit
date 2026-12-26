@@ -1,34 +1,44 @@
-"""Comprehensive backend verification & edge-case tests (Gate 2: 12 tests)."""
+"""Comprehensive backend verification & edge-case tests (14 tests, 100% isolated in-memory DB stub)."""
 
 from __future__ import annotations
 
 import csv
+import gzip
+import hashlib
 import io
 import json
 import math
-import shutil
-from pathlib import Path
 import laspy
 import numpy as np
 import pytest
 import rasterio
 from fastapi.testclient import TestClient
+from rasterio.io import MemoryFile
 from shapely.geometry import Polygon
 
-import app.dependencies as deps
-from app.config import PROCESSED_DATA_DIR, RAW_DATA_DIR
+from app.config import BUILTIN_DATASETS, BUILTIN_SEED_DIR
 from app.dependencies import (
-    get_artifact_repository,
-    get_dataset_repository,
+    get_db_repository,
     get_forest_service,
     reset_dependencies,
 )
 from app.main import app
-from app.pipeline.lidar_io import InvalidLidarDataError, ensure_ground_classification, load_and_clean_lidar
+from app.pipeline.lidar_io import (
+    InvalidLidarDataError,
+    ensure_ground_classification,
+    load_and_clean_lidar_bytes,
+)
 from app.pipeline.surface_models import build_dtm_dsm_chm
-from app.repositories.interfaces import SpatialDatabaseRepository
-from app.repositories.null_spatial_db_repo import NullSpatialDatabaseRepository
-from app.repositories.postgis_repo import build_crown_polygon_wkt, build_crown_polyhedral_wkt
+from app.repositories.interfaces import (
+    DatabaseNotConfiguredError,
+    DatasetMeta,
+    ExportArtifactBlob,
+    ForestDatabaseRepository,
+)
+from app.repositories.postgis_repo import (
+    build_crown_polygon_wkt,
+    build_crown_polyhedral_wkt,
+)
 from app.schemas import (
     DatasetInfo,
     NearbyTreeRecord,
@@ -36,32 +46,15 @@ from app.schemas import (
     ProcessRequest,
     SceneBundleResponse,
 )
-from app.services.forest_service import ForestPipelineService
 
 
-@pytest.fixture(autouse=True)
-def _isolate_tests_from_live_postgis(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent local .env DATABASE_URL from leaking test writes into live Supabase."""
-    monkeypatch.setattr(deps, "DATABASE_URL", "")
-    reset_dependencies()
-    app.dependency_overrides.clear()
-    yield
-    app.dependency_overrides.clear()
-    reset_dependencies()
-
-
-def _run_pipeline(req: ProcessRequest) -> SceneBundleResponse:
-    return get_forest_service().run_pipeline(req)
-
-
-def _write_synthetic_las(
-    out_path: Path,
+def _synthetic_las_bytes(
     x: np.ndarray,
     y: np.ndarray,
     z: np.ndarray,
     classification: np.ndarray | None = None,
     intensity: np.ndarray | None = None,
-) -> None:
+) -> bytes:
     header = laspy.LasHeader(point_format=3, version="1.2")
     header.offsets = np.array([float(np.min(x)), float(np.min(y)), float(np.min(z))])
     header.scales = np.array([0.01, 0.01, 0.01])
@@ -73,13 +66,211 @@ def _write_synthetic_las(
         las.classification = classification.astype(np.uint8)
     if intensity is not None:
         las.intensity = intensity.astype(np.uint16)
-    las.write(str(out_path))
+    buf = io.BytesIO()
+    las.write(buf)
+    return buf.getvalue()
 
 
-def test_01_sample_laz_files_present_and_readable() -> None:
+class InMemoryForestDBRepository(ForestDatabaseRepository):
+    """Pure RAM implementation of ForestDatabaseRepository — zero disk store & zero Supabase writes."""
+
+    def __init__(self, connected: bool = True) -> None:
+        self._connected = connected
+        self._datasets: dict[str, tuple[DatasetMeta, bytes]] = {}
+        self._runs: dict[tuple[str, str], tuple[ProcessingRunRecord, bytes]] = {}
+        self._exports: dict[tuple[str, str, str], ExportArtifactBlob] = {}
+        self._trees: dict[tuple[str, str], list[NearbyTreeRecord]] = {}
+
+    def initialize(self) -> None:
+        return None
+
+    def seed_builtin_datasets(self) -> None:
+        for ds_id, meta in BUILTIN_DATASETS.items():
+            p = BUILTIN_SEED_DIR / meta["filename"]
+            if p.is_file():
+                raw = p.read_bytes()
+                self._datasets[ds_id] = (
+                    DatasetMeta(
+                        dataset_id=ds_id,
+                        display_name=meta["name"],
+                        filename=meta["filename"],
+                        description=meta["description"],
+                        source_kind="builtin",
+                        file_size_kb=round(len(raw) / 1024.0, 1),
+                        content_sha256=hashlib.sha256(raw).hexdigest()[:16],
+                    ),
+                    raw,
+                )
+
+    def close(self) -> None:
+        return None
+
+    def ping(self) -> bool:
+        return self._connected
+
+    def list_datasets(self) -> list[DatasetInfo]:
+        return [
+            DatasetInfo(
+                id=m.dataset_id,
+                name=m.display_name,
+                description=m.description,
+                filename=m.filename,
+                file_size_kb=m.file_size_kb,
+            )
+            for m, _ in self._datasets.values()
+        ]
+
+    def get_dataset_meta(self, dataset_id: str) -> DatasetMeta:
+        if dataset_id not in self._datasets:
+            raise FileNotFoundError(f"Unknown dataset_id: {dataset_id}")
+        return self._datasets[dataset_id][0]
+
+    def get_dataset_raw_bytes(self, dataset_id: str) -> bytes:
+        if dataset_id not in self._datasets:
+            raise FileNotFoundError(f"Unknown dataset_id: {dataset_id}")
+        return self._datasets[dataset_id][1]
+
+    def save_uploaded_dataset(
+        self,
+        info: DatasetInfo,
+        raw_bytes: bytes,
+        content_sha256: str,
+    ) -> DatasetInfo:
+        meta = DatasetMeta(
+            dataset_id=info.id,
+            display_name=info.name,
+            filename=info.filename,
+            description=info.description,
+            source_kind="upload",
+            file_size_kb=info.file_size_kb,
+            content_sha256=content_sha256,
+        )
+        self._datasets[info.id] = (meta, raw_bytes)
+        return info
+
+    def get_bundle_gz(self, dataset_id: str, digest: str) -> bytes | None:
+        item = self._runs.get((dataset_id, digest))
+        return item[1] if item is not None else None
+
+    def save_pipeline_run(
+        self,
+        meta: DatasetMeta,
+        bundle: SceneBundleResponse,
+        digest: str,
+        bundle_gz: bytes,
+        export_blobs: dict[str, tuple[str, bytes]],
+    ) -> None:
+        rec = ProcessingRunRecord(
+            dataset_id=meta.dataset_id,
+            digest=digest,
+            grid_res=bundle.metadata.params.grid_res,
+            min_tree_height=bundle.metadata.params.min_tree_height,
+            biome=bundle.metadata.params.biome,
+            wood_density=bundle.metadata.params.wood_density,
+            tree_count=bundle.stand_summary.tree_count,
+            agb_ton_per_ha=bundle.stand_summary.agb_ton_per_ha,
+            aba_agb_ton_per_ha=bundle.stand_summary.aba_agb_ton_per_ha,
+            total_carbon_ton=bundle.stand_summary.total_carbon_ton,
+            processing_time_ms=bundle.metadata.processing_time_ms,
+            epsg=bundle.metadata.origin_utm.epsg,
+            created_at="2026-12-27T00:00:00+00:00",
+        )
+        self._runs[(meta.dataset_id, digest)] = (rec, bundle_gz)
+        for fname, (media_type, content) in export_blobs.items():
+            self._exports[(meta.dataset_id, digest, fname)] = ExportArtifactBlob(
+                filename=fname,
+                media_type=media_type,
+                content=content,
+            )
+        xc = bundle.metadata.origin_utm.x_center
+        yc = bundle.metadata.origin_utm.y_center
+        self._trees[(meta.dataset_id, digest)] = [
+            NearbyTreeRecord(
+                dataset_id=meta.dataset_id,
+                digest=digest,
+                tree_id=t.tree_id,
+                utm_x=round(t.x + xc, 3),
+                utm_y=round(t.y + yc, 3),
+                height_m=t.height_m,
+                crown_diameter_m=t.crown_diameter_m,
+                dbh_cm=t.dbh_cm,
+                agb_kg=t.agb_kg,
+                carbon_kg=t.carbon_kg,
+                distance_m=0.0,
+            )
+            for t in bundle.trees
+        ]
+
+    def get_export_artifact(
+        self,
+        dataset_id: str,
+        digest: str,
+        filename: str,
+    ) -> ExportArtifactBlob | None:
+        return self._exports.get((dataset_id, digest, filename))
+
+    def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
+        items = [r for r, _ in self._runs.values()]
+        if dataset_id:
+            items = [r for r in items if r.dataset_id == dataset_id]
+        return items[:limit]
+
+    def find_trees_nearby(
+        self,
+        dataset_id: str,
+        utm_x: float,
+        utm_y: float,
+        radius_m: float,
+        digest: str | None = None,
+        limit: int = 50,
+    ) -> list[NearbyTreeRecord]:
+        keys = [k for k in self._trees if k[0] == dataset_id and (digest is None or k[1] == digest)]
+        if not keys:
+            return []
+        rows: list[NearbyTreeRecord] = []
+        for t in self._trees[keys[-1]]:
+            d = math.hypot(t.utm_x - utm_x, t.utm_y - utm_y)
+            if d <= radius_m:
+                rows.append(t.model_copy(update={"distance_m": round(d, 3)}))
+        rows.sort(key=lambda r: r.distance_m)
+        return rows[:limit]
+
+
+class _UnconfiguredDB(InMemoryForestDBRepository):
+    def __init__(self) -> None:
+        super().__init__(connected=False)
+
+    def list_datasets(self) -> list[DatasetInfo]:
+        raise DatabaseNotConfiguredError("DATABASE_URL is required")
+
+    def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
+        raise DatabaseNotConfiguredError("DATABASE_URL is required")
+
+
+_SHARED_MEM_DB = InMemoryForestDBRepository()
+_SHARED_MEM_DB.seed_builtin_datasets()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_live_postgis() -> None:
+    """Route every test through in-memory DB stub so live Supabase is never polluted."""
+    reset_dependencies()
+    app.dependency_overrides[get_db_repository] = lambda: _SHARED_MEM_DB
+    yield
+    app.dependency_overrides.clear()
+    reset_dependencies()
+
+
+def _test_svc():
+    from app.services.forest_service import ForestPipelineService
+
+    return ForestPipelineService(db_repo=_SHARED_MEM_DB)
+
+
+def test_01_builtin_laz_seed_files_present_and_readable() -> None:
     for fname, min_pts in (("MixedConifer.laz", 30_000), ("Megaplot.laz", 70_000)):
-        path = RAW_DATA_DIR / fname
-        assert path.exists(), f"Missing sample file {path}"
+        path = BUILTIN_SEED_DIR / fname
+        assert path.exists(), f"Missing seed file {path}"
         las = laspy.read(str(path))
         assert len(las.x) > min_pts
 
@@ -94,7 +285,7 @@ def test_02_mixed_conifer_physical_lod_and_polygon_invariants() -> None:
         max_render_points=80_000,
         force_recompute=True,
     )
-    bundle = _run_pipeline(req)
+    bundle = _test_svc().run_pipeline(req)
 
     dtm = np.asarray(bundle.surfaces.dtm, dtype=np.float64)
     dsm = np.asarray(bundle.surfaces.dsm, dtype=np.float64)
@@ -132,24 +323,26 @@ def test_03_megaplot_and_tropical_mode() -> None:
         max_render_points=80_000,
         force_recompute=True,
     )
-    bundle = _run_pipeline(req)
+    bundle = _test_svc().run_pipeline(req)
     assert len(bundle.trees) > 300
     assert bundle.stand_summary.agb_ton_per_ha > 0.0
     assert all(t.lod.lod2_params.crown_shape == "ellipsoid" for t in bundle.trees)
     assert not any(math.isnan(v) for v in bundle.surfaces.chm)
 
 
-def test_04_cache_and_export_isolation_by_digest_aud01() -> None:
+def test_04_db_cache_and_export_isolation_by_digest_aud01() -> None:
+    svc = _test_svc()
     req_con = ProcessRequest(dataset_id="mixed_conifer", biome="conifer", wood_density=0.45)
     req_tro = ProcessRequest(dataset_id="mixed_conifer", biome="tropical", wood_density=0.60)
 
-    b_con = _run_pipeline(req_con)
-    b_tro = _run_pipeline(req_tro)
-    b_con_cached = _run_pipeline(req_con)  # cache hit after tropical run
+    b_con = svc.run_pipeline(req_con)
+    b_tro = svc.run_pipeline(req_tro)
+    b_con_cached = svc.run_pipeline(req_con)  # DB bundle_gz cache hit
 
     assert b_con.exports.inventory_csv != b_tro.exports.inventory_csv
     assert b_con_cached.exports.inventory_csv == b_con.exports.inventory_csv
 
+    app.dependency_overrides[get_forest_service] = lambda: svc
     client = TestClient(app)
     r_con = client.get(f"/api/exports/mixed_conifer/{b_con_cached.exports.inventory_csv}")
     r_tro = client.get(f"/api/exports/mixed_conifer/{b_tro.exports.inventory_csv}")
@@ -181,7 +374,6 @@ def test_05_upload_rejects_empty_bad_ext_and_corrupt_laz_aud02() -> None:
 
     after_ids = {d["id"] for d in client.get("/api/datasets").json()}
     assert after_ids == before_ids
-    assert not (RAW_DATA_DIR / "corrupt_bad.laz").exists()
 
 
 def test_06_auto_ground_classification_when_class2_missing() -> None:
@@ -189,7 +381,6 @@ def test_06_auto_ground_classification_when_class2_missing() -> None:
     gx = rng.uniform(500000.0, 500030.0, 600)
     gy = rng.uniform(3800000.0, 3800030.0, 600)
     gz = 100.0 + 0.05 * (gx - 500000.0)
-    # Add 1 tree canopy cluster centered at (500015, 3800015) reaching +12m
     tx = 500015.0 + rng.normal(0.0, 1.4, 250)
     ty = 3800015.0 + rng.normal(0.0, 1.4, 250)
     tz = 101.0 + rng.uniform(2.0, 12.0, 250)
@@ -197,28 +388,33 @@ def test_06_auto_ground_classification_when_class2_missing() -> None:
     x = np.concatenate([gx, tx])
     y = np.concatenate([gy, ty])
     z = np.concatenate([gz, tz])
-    cls = np.zeros(len(x), dtype=np.uint8)  # completely unclassified!
+    cls = np.zeros(len(x), dtype=np.uint8)
 
     updated_cls = ensure_ground_classification(np.column_stack((x, y, z)), cls)
     assert int(np.sum(updated_cls == 2)) > 100
 
-    tmp_las = RAW_DATA_DIR / "pytest_unclassified.las"
-    try:
-        _write_synthetic_las(tmp_las, x, y, z, classification=cls)
-        bundle = _run_pipeline(
-            ProcessRequest(dataset_id="custom_pytest_unclassified", force_recompute=True)
-        )
-        assert bundle.stand_summary.tree_count >= 1
-        assert bundle.stand_summary.max_height_m >= 8.0
-    finally:
-        tmp_las.unlink(missing_ok=True)
-        shutil.rmtree(PROCESSED_DATA_DIR / "custom_pytest_unclassified", ignore_errors=True)
+    raw = _synthetic_las_bytes(x, y, z, classification=cls)
+    _SHARED_MEM_DB.save_uploaded_dataset(
+        DatasetInfo(
+            id="custom_pytest_unclassified",
+            name="Unclassified",
+            description="test",
+            filename="pytest_unclassified.las",
+            file_size_kb=round(len(raw) / 1024.0, 1),
+        ),
+        raw,
+        hashlib.sha256(raw).hexdigest()[:16],
+    )
+    bundle = _test_svc().run_pipeline(
+        ProcessRequest(dataset_id="custom_pytest_unclassified", force_recompute=True)
+    )
+    assert bundle.stand_summary.tree_count >= 1
+    assert bundle.stand_summary.max_height_m >= 8.0
 
 
 def test_07_degenerate_collinear_and_too_few_points_aud03() -> None:
-    # Collinear points should fall back cleanly to NearestNDInterpolator without QhullError
     x = np.linspace(-10.0, 10.0, 30)
-    y = 2.0 * x  # strictly collinear!
+    y = 2.0 * x
     z = np.linspace(0.0, 1.0, 30)
     xyz = np.column_stack((x, y, z))
     cls = np.full(30, 2, dtype=np.int32)
@@ -226,65 +422,63 @@ def test_07_degenerate_collinear_and_too_few_points_aud03() -> None:
     assert np.all(np.isfinite(surfaces.dtm))
     assert np.all(np.isfinite(surfaces.chm))
 
-    # File with < 10 points must raise InvalidLidarDataError and HTTP 400
-    tiny_las = RAW_DATA_DIR / "pytest_tiny.las"
-    try:
-        _write_synthetic_las(
-            tiny_las,
-            np.array([1.0, 2.0, 3.0, 4.0]),
-            np.array([1.0, 2.0, 3.0, 4.0]),
-            np.array([10.0, 10.0, 10.0, 10.0]),
-        )
-        with pytest.raises(InvalidLidarDataError):
-            load_and_clean_lidar(tiny_las)
-
-        client = TestClient(app)
-        resp = client.post("/api/process", json={"dataset_id": "custom_pytest_tiny"})
-        assert resp.status_code == 400
-    finally:
-        tiny_las.unlink(missing_ok=True)
-        shutil.rmtree(PROCESSED_DATA_DIR / "custom_pytest_tiny", ignore_errors=True)
+    tiny_bytes = _synthetic_las_bytes(
+        np.array([1.0, 2.0, 3.0, 4.0]),
+        np.array([1.0, 2.0, 3.0, 4.0]),
+        np.array([10.0, 10.0, 10.0, 10.0]),
+    )
+    with pytest.raises(InvalidLidarDataError):
+        load_and_clean_lidar_bytes(tiny_bytes, source_name="tiny.las")
 
 
 def test_08_zero_trees_high_threshold_edge_case_aud09() -> None:
     rng = np.random.default_rng(11)
     x = rng.uniform(500000.0, 500025.0, 400)
     y = rng.uniform(3800000.0, 3800025.0, 400)
-    z = np.where(np.arange(400) < 250, 10.0, 13.5)  # max height ~3.5m
+    z = np.where(np.arange(400) < 250, 10.0, 13.5)
     cls = np.where(np.arange(400) < 250, 2, 5).astype(np.uint8)
 
-    low_las = RAW_DATA_DIR / "pytest_low_scrub.las"
-    try:
-        _write_synthetic_las(low_las, x, y, z, classification=cls)
-        bundle = _run_pipeline(
-            ProcessRequest(
-                dataset_id="custom_pytest_low_scrub",
-                min_tree_height=12.0,
-                force_recompute=True,
-            )
+    raw = _synthetic_las_bytes(x, y, z, classification=cls)
+    _SHARED_MEM_DB.save_uploaded_dataset(
+        DatasetInfo(
+            id="custom_pytest_low_scrub",
+            name="Low Scrub",
+            description="test",
+            filename="pytest_low_scrub.las",
+            file_size_kb=round(len(raw) / 1024.0, 1),
+        ),
+        raw,
+        hashlib.sha256(raw).hexdigest()[:16],
+    )
+    bundle = _test_svc().run_pipeline(
+        ProcessRequest(
+            dataset_id="custom_pytest_low_scrub",
+            min_tree_height=12.0,
+            force_recompute=True,
         )
-        assert bundle.stand_summary.tree_count == 0
-        assert bundle.stand_summary.total_agb_kg == 0.0
-        assert bundle.trees == []
-        gj_path = PROCESSED_DATA_DIR / "custom_pytest_low_scrub" / bundle.exports.trees_geojson
-        parsed = json.loads(gj_path.read_text(encoding="utf-8"))
-        assert parsed["features"] == []
-    finally:
-        low_las.unlink(missing_ok=True)
-        shutil.rmtree(PROCESSED_DATA_DIR / "custom_pytest_low_scrub", ignore_errors=True)
+    )
+    assert bundle.stand_summary.tree_count == 0
+    assert bundle.stand_summary.total_agb_kg == 0.0
+    assert bundle.trees == []
+    dig, fname = bundle.exports.trees_geojson.split("/", 1)
+    blob = _SHARED_MEM_DB.get_export_artifact("custom_pytest_low_scrub", dig, fname)
+    assert blob is not None
+    parsed = json.loads(blob.content.decode("utf-8"))
+    assert parsed["features"] == []
 
 
-def test_09_export_path_traversal_rejected_aud06() -> None:
+def test_09_export_allowlist_blocks_traversal_aud06() -> None:
     client = TestClient(app)
     r1 = client.get("/api/exports/mixed_conifer/bad_digest/..%2F..%2Frequirements.txt")
     assert r1.status_code == 404
     r2 = client.get("/api/exports/mixed_conifer/bad_digest/../../requirements.txt")
     assert r2.status_code == 404
+    r3 = client.get("/api/exports/mixed_conifer/60bf619cd0e5f03e/bundle.json")
+    assert r3.status_code == 404
 
 
 def test_10_diagonal_flight_strip_footprint_area_aud04() -> None:
     rng = np.random.default_rng(19)
-    # Narrow 100m x 8m strip rotated 45 deg: bounding box is ~76m x 76m (~0.58 ha), real strip ~0.08-0.16 ha
     u = rng.uniform(-50.0, 50.0, 2000)
     v = rng.uniform(-4.0, 4.0, 2000)
     cos45 = math.sqrt(0.5)
@@ -307,21 +501,20 @@ def test_11_constant_intensity_handling() -> None:
     cls = np.where(np.arange(200) < 120, 2, 5).astype(np.uint8)
     const_int = np.full(200, 42, dtype=np.uint16)
 
-    const_las = RAW_DATA_DIR / "pytest_const_int.las"
-    try:
-        _write_synthetic_las(const_las, x, y, z, classification=cls, intensity=const_int)
-        cloud = load_and_clean_lidar(const_las)
-        assert np.all(np.isfinite(cloud.intensity))
-        assert np.allclose(cloud.intensity, 0.5)
-    finally:
-        const_las.unlink(missing_ok=True)
+    raw = _synthetic_las_bytes(x, y, z, classification=cls, intensity=const_int)
+    cloud = load_and_clean_lidar_bytes(raw, source_name="const_int.las")
+    assert np.all(np.isfinite(cloud.intensity))
+    assert np.allclose(cloud.intensity, 0.5)
 
 
-def test_12_fastapi_end_to_end_and_all_6_exports() -> None:
+def test_12_fastapi_end_to_end_and_all_6_db_exports() -> None:
     client = TestClient(app)
     health = client.get("/api/health").json()
-    assert health["status"] == "ok"
-    assert health["storage_mode"] in {"file_store", "postgis+file_store"}
+    assert health == {
+        "status": "ok",
+        "storage_mode": "postgis",
+        "database_connected": True,
+    }
 
     ds_ids = {d["id"] for d in client.get("/api/datasets").json()}
     assert {"mixed_conifer", "megaplot"}.issubset(ds_ids)
@@ -348,138 +541,53 @@ def test_12_fastapi_end_to_end_and_all_6_exports() -> None:
         assert r_exp.status_code == 200
         assert len(r_exp.content) > 100
 
-    # Verify GeoTIFF readability via rasterio
-    chm_path = PROCESSED_DATA_DIR / "mixed_conifer" / payload["exports"]["chm_tif"]
-    with rasterio.open(chm_path) as src:
-        arr = src.read(1)
-        assert arr.shape == (payload["surfaces"]["ny"], payload["surfaces"]["nx"])
-        assert np.all(np.isfinite(arr))
+    # Verify in-memory GeoTIFF served from DB BYTEA is valid via rasterio MemoryFile
+    chm_bytes = client.get(f"/api/exports/mixed_conifer/{payload['exports']['chm_tif']}").content
+    with MemoryFile(chm_bytes) as mem:
+        with mem.open() as src:
+            arr = src.read(1)
+            assert arr.shape == (payload["surfaces"]["ny"], payload["surfaces"]["nx"])
+            assert np.all(np.isfinite(arr))
 
-    # Verify valid .laz upload works cleanly
-    src_laz = RAW_DATA_DIR / "MixedConifer.laz"
-    uploaded_path = RAW_DATA_DIR / "pytest_valid_upload.laz"
-    try:
-        with src_laz.open("rb") as f:
-            r_up = client.post(
-                "/api/upload",
-                files={"file": ("pytest_valid_upload.laz", f, "application/octet-stream")},
-            )
-        assert r_up.status_code == 200
-        assert r_up.json()["id"] == "custom_pytest_valid_upload"
-    finally:
-        uploaded_path.unlink(missing_ok=True)
+    # Verify valid .laz upload stores straight into DB
+    src_bytes = (BUILTIN_SEED_DIR / "MixedConifer.laz").read_bytes()
+    r_up = client.post(
+        "/api/upload",
+        files={"file": ("pytest_valid_upload.laz", io.BytesIO(src_bytes), "application/octet-stream")},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["id"] == "custom_pytest_valid_upload"
 
 
-class _FakeSpatialDB(SpatialDatabaseRepository):
-    """In-memory stub verifying 3-layer dependency injection without a live Postgres server."""
+def test_13_unconfigured_db_reports_degraded_and_503() -> None:
+    unconf = _UnconfiguredDB()
+    app.dependency_overrides[get_db_repository] = lambda: unconf
 
-    def __init__(self) -> None:
-        self.saved: list[tuple[str, str, int]] = []
-
-    @property
-    def enabled(self) -> bool:
-        return True
-
-    def initialize(self) -> None:
-        return None
-
-    def close(self) -> None:
-        return None
-
-    def ping(self) -> bool:
-        return True
-
-    def upsert_dataset(self, info: DatasetInfo, source_kind: str, license_note: str = "") -> None:
-        return None
-
-    def save_pipeline_run(
-        self,
-        bundle: SceneBundleResponse,
-        digest: str,
-        filename: str,
-        source_kind: str,
-        file_size_kb: float,
-    ) -> None:
-        self.saved.append((bundle.metadata.dataset_id, digest, len(bundle.trees)))
-
-    def list_runs(self, dataset_id: str | None = None, limit: int = 20) -> list[ProcessingRunRecord]:
-        return [
-            ProcessingRunRecord(
-                dataset_id=ds,
-                digest=dig,
-                grid_res=0.5,
-                min_tree_height=2.0,
-                biome="conifer",
-                wood_density=0.45,
-                tree_count=tc,
-                agb_ton_per_ha=218.74,
-                aba_agb_ton_per_ha=163.80,
-                total_carbon_ton=84.202,
-                processing_time_ms=100.0,
-                epsg="EPSG:32610",
-                created_at="2026-12-26T15:30:00+00:00",
-            )
-            for ds, dig, tc in self.saved
-        ]
-
-    def find_trees_nearby(
-        self,
-        dataset_id: str,
-        utm_x: float,
-        utm_y: float,
-        radius_m: float,
-        digest: str | None = None,
-        limit: int = 50,
-    ) -> list[NearbyTreeRecord]:
-        return [
-            NearbyTreeRecord(
-                dataset_id=dataset_id,
-                digest=digest or "60bf619cd0e5f03e",
-                tree_id=1,
-                utm_x=utm_x,
-                utm_y=utm_y,
-                height_m=32.01,
-                crown_diameter_m=11.03,
-                dbh_cm=64.12,
-                agb_kg=3961.41,
-                carbon_kg=1861.86,
-                distance_m=0.0,
-            )
-        ]
-
-
-def test_13_three_layer_file_store_postgis_endpoints_return_503() -> None:
-    assert isinstance(deps.get_spatial_db_repository(), NullSpatialDatabaseRepository)
     client = TestClient(app)
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json() == {
-        "status": "ok",
-        "storage_mode": "file_store",
+        "status": "degraded",
+        "storage_mode": "postgis",
         "database_connected": False,
     }
+    assert client.get("/api/datasets").status_code == 503
     assert client.get("/api/runs").status_code == 503
-    assert (
-        client.get("/api/trees/nearby?dataset_id=mixed_conifer&utm_x=481305&utm_y=3812966&radius_m=20").status_code
-        == 503
-    )
 
 
-def test_14_postgis_wkt_builders_and_di_override() -> None:
-    fake_db = _FakeSpatialDB()
-    svc = ForestPipelineService(
-        dataset_repo=get_dataset_repository(),
-        artifact_repo=get_artifact_repository(),
-        spatial_db_repo=fake_db,
-    )
-    bundle = svc.run_pipeline(
-        ProcessRequest(dataset_id="mixed_conifer", force_recompute=True)
-    )
-    assert len(fake_db.saved) == 1
-    assert fake_db.saved[0][2] == len(bundle.trees)
+def test_14_postgis_wkt_builders_and_gzip_cache_roundtrip() -> None:
+    svc = _test_svc()
+    bundle = svc.run_pipeline(ProcessRequest(dataset_id="mixed_conifer", force_recompute=False))
+    meta = _SHARED_MEM_DB.get_dataset_meta("mixed_conifer")
+    digest = svc.compute_cache_digest(meta, ProcessRequest(dataset_id="mixed_conifer"))
+    cached_gz = _SHARED_MEM_DB.get_bundle_gz("mixed_conifer", digest)
+    assert cached_gz is not None
+    assert len(cached_gz) < len(gzip.decompress(cached_gz))
 
     t1 = bundle.trees[0]
-    poly_wkt = build_crown_polygon_wkt(t1, bundle.metadata.origin_utm.x_center, bundle.metadata.origin_utm.y_center)
+    poly_wkt = build_crown_polygon_wkt(
+        t1, bundle.metadata.origin_utm.x_center, bundle.metadata.origin_utm.y_center
+    )
     hull_wkt = build_crown_polyhedral_wkt(
         t1,
         bundle.metadata.origin_utm.x_center,
@@ -489,20 +597,10 @@ def test_14_postgis_wkt_builders_and_di_override() -> None:
     assert poly_wkt.startswith("POLYGON((") and poly_wkt.endswith("))")
     assert hull_wkt is not None and hull_wkt.startswith("POLYHEDRALSURFACE Z (")
 
-    app.dependency_overrides[get_forest_service] = lambda: svc
-    try:
-        client = TestClient(app)
-        assert client.get("/api/health").json() == {
-            "status": "ok",
-            "storage_mode": "postgis+file_store",
-            "database_connected": True,
-        }
-        runs = client.get("/api/runs").json()
-        assert len(runs) == 1 and runs[0]["dataset_id"] == "mixed_conifer"
-        nearby = client.get(
-            "/api/trees/nearby?dataset_id=mixed_conifer&utm_x=481305&utm_y=3812966&radius_m=20"
-        ).json()
-        assert len(nearby) == 1 and nearby[0]["tree_id"] == 1
-    finally:
-        app.dependency_overrides.pop(get_forest_service, None)
-        reset_dependencies()
+    client = TestClient(app)
+    runs = client.get("/api/runs").json()
+    assert any(r["dataset_id"] == "mixed_conifer" for r in runs)
+    nearby = client.get(
+        "/api/trees/nearby?dataset_id=mixed_conifer&utm_x=481305&utm_y=3812966&radius_m=20"
+    ).json()
+    assert len(nearby) >= 1

@@ -1,18 +1,18 @@
-"""Standard GIS format exporters: GeoTIFF (.tif), GeoJSON (.geojson), and CSV."""
+"""In-memory standard GIS format exporters: GeoTIFF (.tif), GeoJSON (.geojson), and CSV."""
 
 from __future__ import annotations
 
 import csv
+import io
 import json
-from pathlib import Path
 import numpy as np
 from affine import Affine
-import rasterio
 from rasterio.crs import CRS
+from rasterio.io import MemoryFile
 
-from app.config import DEFAULT_CRS_EPSG
-from app.schemas import BiomassGrid, ExportFiles, TreeFeature
+from app.config import ALLOWED_EXPORT_FILES, DEFAULT_CRS_EPSG
 from app.pipeline.surface_models import SurfaceModels
+from app.schemas import BiomassGrid, ExportFiles, TreeFeature
 
 
 def _resolve_crs(epsg: str) -> CRS:
@@ -22,39 +22,37 @@ def _resolve_crs(epsg: str) -> CRS:
         return CRS.from_string(DEFAULT_CRS_EPSG)
 
 
-def _write_geotiff(
-    out_path: Path,
+def _encode_geotiff_bytes(
     grid_2d: np.ndarray,
     x_min_utm: float,
     y_min_utm: float,
     grid_res: float,
     crs: CRS,
-) -> None:
-    """Write a North-up float32 GeoTIFF with exact cell-center geotransform."""
+) -> bytes:
+    """Serialize a North-up float32 LZW GeoTIFF into memory bytes with exact cell-center geotransform."""
     ny, nx = grid_2d.shape
     west = x_min_utm - 0.5 * grid_res
     north = y_min_utm + (ny - 0.5) * grid_res
     transform = Affine(grid_res, 0.0, west, 0.0, -grid_res, north)
     data = np.flipud(grid_2d.astype(np.float32))
 
-    with rasterio.open(
-        out_path,
-        "w",
-        driver="GTiff",
-        height=ny,
-        width=nx,
-        count=1,
-        dtype="float32",
-        crs=crs,
-        transform=transform,
-        nodata=-9999.0,
-        compress="lzw",
-    ) as dst:
-        dst.write(data, 1)
+    with MemoryFile() as memfile:
+        with memfile.open(
+            driver="GTiff",
+            height=ny,
+            width=nx,
+            count=1,
+            dtype="float32",
+            crs=crs,
+            transform=transform,
+            nodata=-9999.0,
+            compress="lzw",
+        ) as dst:
+            dst.write(data, 1)
+        return memfile.read()
 
 
-def export_gis_artifacts(
-    out_dir: Path,
+def export_gis_artifacts_bytes(
     surfaces: SurfaceModels,
     trees: list[TreeFeature],
     biomass_grid: BiomassGrid,
@@ -63,41 +61,22 @@ def export_gis_artifacts(
     z_base_utm: float,
     epsg: str,
     export_prefix: str = "",
-) -> ExportFiles:
-    """Export DTM, DSM, CHM GeoTIFFs, LOD0 tree canopy & ABA GeoJSONs, and CSV table."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+) -> tuple[ExportFiles, dict[str, tuple[str, bytes]]]:
+    """Generate 6 standard GIS artifacts entirely in memory for PostgreSQL BYTEA storage."""
     crs = _resolve_crs(epsg)
-
     x_min_utm = x_center + surfaces.x_min
     y_min_utm = y_center + surfaces.y_min
 
-    # Write GeoTIFFs (true ASL elevation for DTM/DSM, canopy height for CHM)
-    _write_geotiff(
-        out_dir / "dtm.tif",
-        surfaces.dtm + z_base_utm,
-        x_min_utm,
-        y_min_utm,
-        surfaces.grid_res,
-        crs,
+    dtm_bytes = _encode_geotiff_bytes(
+        surfaces.dtm + z_base_utm, x_min_utm, y_min_utm, surfaces.grid_res, crs
     )
-    _write_geotiff(
-        out_dir / "dsm.tif",
-        surfaces.dsm + z_base_utm,
-        x_min_utm,
-        y_min_utm,
-        surfaces.grid_res,
-        crs,
+    dsm_bytes = _encode_geotiff_bytes(
+        surfaces.dsm + z_base_utm, x_min_utm, y_min_utm, surfaces.grid_res, crs
     )
-    _write_geotiff(
-        out_dir / "chm.tif",
-        surfaces.chm,
-        x_min_utm,
-        y_min_utm,
-        surfaces.grid_res,
-        crs,
+    chm_bytes = _encode_geotiff_bytes(
+        surfaces.chm, x_min_utm, y_min_utm, surfaces.grid_res, crs
     )
 
-    # Write LOD0 individual tree crowns GeoJSON in UTM coordinates
     tree_features = []
     for t in trees:
         ring = [[round(px + x_center, 3), round(py + y_center, 3)] for px, py in t.lod.lod0_polygon]
@@ -125,18 +104,16 @@ def export_gis_artifacts(
                 },
             }
         )
+    trees_geojson_bytes = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "name": "trees_lod0",
+            "crs": {"type": "name", "properties": {"name": epsg}},
+            "features": tree_features,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
 
-    trees_geojson = {
-        "type": "FeatureCollection",
-        "name": "trees_lod0",
-        "crs": {"type": "name", "properties": {"name": epsg}},
-        "features": tree_features,
-    }
-    (out_dir / "trees_lod0.geojson").write_text(
-        json.dumps(trees_geojson, ensure_ascii=False), encoding="utf-8"
-    )
-
-    # Write 10m x 10m ABA biomass density grid GeoJSON
     half_cell = 0.5 * biomass_grid.cell_size
     grid_features = []
     for c in biomass_grid.cells:
@@ -163,60 +140,66 @@ def export_gis_artifacts(
                 },
             }
         )
+    grid_geojson_bytes = json.dumps(
+        {
+            "type": "FeatureCollection",
+            "name": "biomass_grid_aba",
+            "crs": {"type": "name", "properties": {"name": epsg}},
+            "features": grid_features,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
 
-    grid_geojson = {
-        "type": "FeatureCollection",
-        "name": "biomass_grid_aba",
-        "crs": {"type": "name", "properties": {"name": epsg}},
-        "features": grid_features,
-    }
-    (out_dir / "biomass_grid.geojson").write_text(
-        json.dumps(grid_geojson, ensure_ascii=False), encoding="utf-8"
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(
+        [
+            "tree_id",
+            "utm_x",
+            "utm_y",
+            "ground_elevation_m",
+            "height_m",
+            "crown_base_m",
+            "crown_area_m2",
+            "crown_diameter_m",
+            "crown_volume_m3",
+            "dbh_cm",
+            "agb_kg",
+            "carbon_kg",
+            "co2e_kg",
+            "point_count",
+        ]
     )
-
-    # Write forest inventory CSV
-    csv_path = out_dir / "forest_inventory.csv"
-    with csv_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+    for t in trees:
         writer.writerow(
             [
-                "tree_id",
-                "utm_x",
-                "utm_y",
-                "ground_elevation_m",
-                "height_m",
-                "crown_base_m",
-                "crown_area_m2",
-                "crown_diameter_m",
-                "crown_volume_m3",
-                "dbh_cm",
-                "agb_kg",
-                "carbon_kg",
-                "co2e_kg",
-                "point_count",
+                t.tree_id,
+                round(t.x + x_center, 3),
+                round(t.y + y_center, 3),
+                round(t.z_base + z_base_utm, 2),
+                t.height_m,
+                t.crown_base_m,
+                t.crown_area_m2,
+                t.crown_diameter_m,
+                t.crown_volume_m3,
+                t.dbh_cm,
+                t.agb_kg,
+                t.carbon_kg,
+                t.co2e_kg,
+                t.point_count,
             ]
         )
-        for t in trees:
-            writer.writerow(
-                [
-                    t.tree_id,
-                    round(t.x + x_center, 3),
-                    round(t.y + y_center, 3),
-                    round(t.z_base + z_base_utm, 2),
-                    t.height_m,
-                    t.crown_base_m,
-                    t.crown_area_m2,
-                    t.crown_diameter_m,
-                    t.crown_volume_m3,
-                    t.dbh_cm,
-                    t.agb_kg,
-                    t.carbon_kg,
-                    t.co2e_kg,
-                    t.point_count,
-                ]
-            )
+    csv_bytes = csv_buf.getvalue().encode("utf-8")
 
-    return ExportFiles(
+    blobs: dict[str, tuple[str, bytes]] = {
+        "dtm.tif": (ALLOWED_EXPORT_FILES["dtm.tif"], dtm_bytes),
+        "dsm.tif": (ALLOWED_EXPORT_FILES["dsm.tif"], dsm_bytes),
+        "chm.tif": (ALLOWED_EXPORT_FILES["chm.tif"], chm_bytes),
+        "trees_lod0.geojson": (ALLOWED_EXPORT_FILES["trees_lod0.geojson"], trees_geojson_bytes),
+        "biomass_grid.geojson": (ALLOWED_EXPORT_FILES["biomass_grid.geojson"], grid_geojson_bytes),
+        "forest_inventory.csv": (ALLOWED_EXPORT_FILES["forest_inventory.csv"], csv_bytes),
+    }
+    exports = ExportFiles(
         dtm_tif=f"{export_prefix}dtm.tif",
         dsm_tif=f"{export_prefix}dsm.tif",
         chm_tif=f"{export_prefix}chm.tif",
@@ -224,3 +207,4 @@ def export_gis_artifacts(
         biomass_grid_geojson=f"{export_prefix}biomass_grid.geojson",
         inventory_csv=f"{export_prefix}forest_inventory.csv",
     )
+    return exports, blobs

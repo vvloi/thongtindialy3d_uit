@@ -1,9 +1,8 @@
-"""FastAPI HTTP routes for Forest LiDAR GIS 3D (Layer 1: Presentation)."""
+"""FastAPI HTTP routes for Forest LiDAR GIS 3D (Layer 1: Presentation, DB-only)."""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse
 
 from app.dependencies import (
     get_dataset_service,
@@ -11,8 +10,7 @@ from app.dependencies import (
     get_forest_service,
 )
 from app.pipeline.lidar_io import InvalidLidarDataError
-from app.repositories.file_dataset_repo import DatasetUploadError
-from app.repositories.interfaces import SpatialDatabaseUnavailableError
+from app.repositories.interfaces import DatabaseNotConfiguredError, DatasetUploadError
 from app.schemas import (
     DatasetInfo,
     HealthResponse,
@@ -39,7 +37,10 @@ def health_check(
 def get_datasets(
     dataset_svc: DatasetService = Depends(get_dataset_service),
 ) -> list[DatasetInfo]:
-    return dataset_svc.list_datasets()
+    try:
+        return dataset_svc.list_datasets()
+    except DatabaseNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/process", response_model=SceneBundleResponse)
@@ -54,6 +55,8 @@ def process_dataset(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InvalidLidarDataError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DatabaseNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
 
@@ -67,6 +70,8 @@ def upload_lidar_file(
         return dataset_svc.upload_dataset(filename=file.filename, stream=file.file)
     except DatasetUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except DatabaseNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/exports/{dataset_id}/{digest}/{filename}")
@@ -75,12 +80,15 @@ def download_export_by_digest(
     digest: str,
     filename: str,
     export_svc: ExportService = Depends(get_export_service),
-) -> FileResponse:
-    result = export_svc.get_export(dataset_id=dataset_id, digest=digest, filename=filename)
-    if result is None:
+) -> Response:
+    blob = export_svc.get_export(dataset_id=dataset_id, digest=digest, filename=filename)
+    if blob is None:
         raise HTTPException(status_code=404, detail="Export file not found")
-    path, safe_fn, media_type = result
-    return FileResponse(path=str(path), filename=safe_fn, media_type=media_type)
+    return Response(
+        content=blob.content,
+        media_type=blob.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{blob.filename}"'},
+    )
 
 
 @router.get("/runs", response_model=list[ProcessingRunRecord])
@@ -91,7 +99,7 @@ def list_processing_runs(
 ) -> list[ProcessingRunRecord]:
     try:
         return forest_svc.list_runs(dataset_id=dataset_id, limit=limit)
-    except SpatialDatabaseUnavailableError as exc:
+    except DatabaseNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
@@ -114,5 +122,5 @@ def get_trees_nearby(
             digest=digest,
             limit=limit,
         )
-    except SpatialDatabaseUnavailableError as exc:
+    except DatabaseNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

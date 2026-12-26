@@ -1,37 +1,27 @@
-"""Export serving service with path-traversal protection and GIS MIME mapping."""
+"""Export serving service reading GIS artifacts strictly from PostgreSQL BYTEA."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from app.repositories.interfaces import ArtifactRepository
-
-GIS_MEDIA_TYPES: dict[str, str] = {
-    ".tif": "image/tiff",
-    ".geojson": "application/geo+json",
-    ".csv": "text/csv; charset=utf-8",
-}
+from app.config import ALLOWED_EXPORT_FILES
+from app.repositories.interfaces import ExportArtifactBlob, ForestDatabaseRepository
 
 
 class ExportService:
-    """Resolves digest-isolated GIS export files safely via ArtifactRepository."""
+    """Serves allowlisted GIS export blobs directly from the `export_artifacts` DB table."""
 
-    def __init__(self, artifact_repo: ArtifactRepository) -> None:
-        self._artifact_repo = artifact_repo
+    def __init__(self, db_repo: ForestDatabaseRepository) -> None:
+        self._db_repo = db_repo
 
     def get_export(
         self,
         dataset_id: str,
         digest: str,
         filename: str,
-    ) -> tuple[Path, str, str] | None:
-        safe_fn = Path(filename).name
-        resolved = self._artifact_repo.resolve_export_file(
+    ) -> ExportArtifactBlob | None:
+        if filename not in ALLOWED_EXPORT_FILES:
+            return None
+        return self._db_repo.get_export_artifact(
             dataset_id=dataset_id,
             digest=digest,
-            filename=safe_fn,
+            filename=filename,
         )
-        if resolved is None:
-            return None
-        media_type = GIS_MEDIA_TYPES.get(resolved.suffix.lower(), "application/octet-stream")
-        return resolved, safe_fn, media_type

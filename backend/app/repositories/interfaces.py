@@ -1,88 +1,52 @@
-"""Abstract repository contracts separating data access from business logic."""
+"""Unified Layer 3 repository contract for DB-only PostgreSQL/PostGIS storage."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from pathlib import Path
-from typing import BinaryIO
 
 from app.schemas import DatasetInfo, NearbyTreeRecord, ProcessingRunRecord, SceneBundleResponse
 
 
+class DatasetUploadError(ValueError):
+    """Raised when an uploaded LAS/LAZ payload fails extension, size, or header validation."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class DatabaseNotConfiguredError(RuntimeError):
+    """Raised when DATABASE_URL is missing or PostgreSQL/PostGIS is unavailable."""
+
+
 @dataclass(frozen=True)
-class ResolvedDataset:
+class DatasetMeta:
     dataset_id: str
     display_name: str
-    path: Path
+    filename: str
+    description: str
     source_kind: str  # "builtin" | "upload"
+    file_size_kb: float
+    content_sha256: str
 
 
-class SpatialDatabaseUnavailableError(RuntimeError):
-    """Raised when a PostGIS-only query is invoked without an active PostgreSQL connection."""
+@dataclass(frozen=True)
+class ExportArtifactBlob:
+    filename: str
+    media_type: str
+    content: bytes
 
 
-class DatasetRepository(ABC):
-    """Access contract for raw .las/.laz dataset metadata and storage."""
-
-    @abstractmethod
-    def list_datasets(self) -> list[DatasetInfo]:
-        raise NotImplementedError
-
-    @abstractmethod
-    def resolve(self, dataset_id: str) -> ResolvedDataset:
-        raise NotImplementedError
-
-    @abstractmethod
-    def save_upload(
-        self,
-        original_filename: str,
-        stream: BinaryIO,
-        max_bytes: int,
-        min_points: int,
-    ) -> DatasetInfo:
-        raise NotImplementedError
-
-
-class ArtifactRepository(ABC):
-    """Access contract for digest-isolated bundle caches and standard GIS export files."""
-
-    @abstractmethod
-    def get_run_dir(self, dataset_id: str, digest: str) -> Path:
-        raise NotImplementedError
-
-    @abstractmethod
-    def has_complete_cache(self, dataset_id: str, digest: str) -> bool:
-        raise NotImplementedError
-
-    @abstractmethod
-    def read_bundle_json(self, dataset_id: str, digest: str) -> str:
-        raise NotImplementedError
-
-    @abstractmethod
-    def write_bundle_json(self, dataset_id: str, digest: str, json_text: str) -> Path:
-        raise NotImplementedError
-
-    @abstractmethod
-    def resolve_export_file(
-        self,
-        dataset_id: str,
-        digest: str,
-        filename: str,
-    ) -> Path | None:
-        raise NotImplementedError
-
-
-class SpatialDatabaseRepository(ABC):
-    """Access contract for optional PostgreSQL/PostGIS spatial persistence & queries."""
-
-    @property
-    @abstractmethod
-    def enabled(self) -> bool:
-        raise NotImplementedError
+class ForestDatabaseRepository(ABC):
+    """Single persistence contract storing raw LAZ, bundle cache, exports, and PostGIS geometries."""
 
     @abstractmethod
     def initialize(self) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def seed_builtin_datasets(self) -> None:
         raise NotImplementedError
 
     @abstractmethod
@@ -94,18 +58,48 @@ class SpatialDatabaseRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def upsert_dataset(self, info: DatasetInfo, source_kind: str, license_note: str = "") -> None:
+    def list_datasets(self) -> list[DatasetInfo]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_dataset_meta(self, dataset_id: str) -> DatasetMeta:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_dataset_raw_bytes(self, dataset_id: str) -> bytes:
+        raise NotImplementedError
+
+    @abstractmethod
+    def save_uploaded_dataset(
+        self,
+        info: DatasetInfo,
+        raw_bytes: bytes,
+        content_sha256: str,
+    ) -> DatasetInfo:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_bundle_gz(self, dataset_id: str, digest: str) -> bytes | None:
         raise NotImplementedError
 
     @abstractmethod
     def save_pipeline_run(
         self,
+        meta: DatasetMeta,
         bundle: SceneBundleResponse,
         digest: str,
-        filename: str,
-        source_kind: str,
-        file_size_kb: float,
+        bundle_gz: bytes,
+        export_blobs: dict[str, tuple[str, bytes]],
     ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_export_artifact(
+        self,
+        dataset_id: str,
+        digest: str,
+        filename: str,
+    ) -> ExportArtifactBlob | None:
         raise NotImplementedError
 
     @abstractmethod

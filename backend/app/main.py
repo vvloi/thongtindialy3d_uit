@@ -1,4 +1,4 @@
-"""FastAPI application bootstrap for Forest LiDAR GIS 3D (3-layer backend)."""
+"""FastAPI application bootstrap for Forest LiDAR GIS 3D (3-layer, DB-only PostGIS)."""
 
 from __future__ import annotations
 
@@ -8,22 +8,19 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_router
-from app.config import POSTGIS_REQUIRED
-from app.dependencies import get_spatial_db_repository
+from app.dependencies import get_db_repository
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    db_repo = get_spatial_db_repository()
-    if db_repo.enabled:
-        try:
-            db_repo.initialize()
-        except Exception as exc:
-            if POSTGIS_REQUIRED:
-                raise
-            logger.warning("PostGIS initialization deferred (falling back to file_store): %s", exc)
+    db_repo = get_db_repository()
+    try:
+        db_repo.initialize()
+        db_repo.seed_builtin_datasets()
+    except Exception as exc:
+        logger.warning("PostGIS startup init/seed skipped (check DATABASE_URL): %s", exc)
     try:
         yield
     finally:
@@ -34,9 +31,9 @@ app = FastAPI(
     title="Forest LiDAR GIS 3D API",
     description=(
         "API xử lý LiDAR rừng theo kiến trúc 3 tầng (API -> Service -> Repository), "
-        "hỗ trợ File Store cô lập mã băm và tùy chọn PostgreSQL/PostGIS."
+        "lưu trữ 100% trong PostgreSQL/PostGIS (không dùng file store khi chạy)."
     ),
-    version="2.0.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 

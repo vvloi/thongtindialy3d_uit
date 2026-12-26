@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 from pathlib import Path
 import laspy
 import numpy as np
@@ -110,25 +111,22 @@ def ensure_ground_classification(
     return cls.astype(np.int32)
 
 
-def load_and_clean_lidar(
-    las_path: Path,
+def _clean_las_object(
+    las: laspy.LasData,
+    source_name: str,
     sor_k: int = SOR_K_NEIGHBORS,
     sor_std: float = SOR_STD_RATIO,
 ) -> CleanedPointCloud:
-    """Read a .las/.laz file, filter statistical outliers, ensure ground class, and center locally."""
-    try:
-        las = laspy.read(str(las_path))
-        x = np.asarray(las.x, dtype=np.float64)
-        y = np.asarray(las.y, dtype=np.float64)
-        z = np.asarray(las.z, dtype=np.float64)
-    except Exception as exc:
-        raise InvalidLidarDataError(f"Không thể giải mã tệp LiDAR '{las_path.name}': {exc}") from exc
+    """Filter outliers, ensure ground class, normalize intensity, and center locally."""
+    x = np.asarray(las.x, dtype=np.float64)
+    y = np.asarray(las.y, dtype=np.float64)
+    z = np.asarray(las.z, dtype=np.float64)
 
     raw_count = len(x)
     finite_mask = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
     if int(np.sum(finite_mask)) < 10:
         raise InvalidLidarDataError(
-            f"Tệp LiDAR '{las_path.name}' chỉ có {int(np.sum(finite_mask))} điểm hợp lệ (yêu cầu tối thiểu 10 điểm)."
+            f"Tệp LiDAR '{source_name}' chỉ có {int(np.sum(finite_mask))} điểm hợp lệ (yêu cầu tối thiểu 10 điểm)."
         )
 
     xyz = np.column_stack((x[finite_mask], y[finite_mask], z[finite_mask]))
@@ -182,3 +180,30 @@ def load_and_clean_lidar(
         z_ref=z_ref,
         epsg=epsg,
     )
+
+
+def load_and_clean_lidar_bytes(
+    raw_bytes: bytes,
+    source_name: str,
+    sor_k: int = SOR_K_NEIGHBORS,
+    sor_std: float = SOR_STD_RATIO,
+) -> CleanedPointCloud:
+    """Decode raw .las/.laz bytes directly in memory (zero runtime filesystem store)."""
+    try:
+        las = laspy.read(io.BytesIO(raw_bytes))
+    except Exception as exc:
+        raise InvalidLidarDataError(f"Không thể giải mã tệp LiDAR '{source_name}': {exc}") from exc
+    return _clean_las_object(las, source_name=source_name, sor_k=sor_k, sor_std=sor_std)
+
+
+def load_and_clean_lidar(
+    las_path: Path,
+    sor_k: int = SOR_K_NEIGHBORS,
+    sor_std: float = SOR_STD_RATIO,
+) -> CleanedPointCloud:
+    """Read a .las/.laz file from disk, filter outliers, and center locally."""
+    try:
+        las = laspy.read(str(las_path))
+    except Exception as exc:
+        raise InvalidLidarDataError(f"Không thể giải mã tệp LiDAR '{las_path.name}': {exc}") from exc
+    return _clean_las_object(las, source_name=las_path.name, sor_k=sor_k, sor_std=sor_std)

@@ -12,14 +12,12 @@ RUN apt-get update \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -c "import fastapi, uvicorn, laspy, numpy, scipy, skimage, shapely, rasterio, psycopg, psycopg_pool; print('DEPS_OK')"
+    && python -c "import fastapi, uvicorn, dotenv, laspy, numpy, scipy, skimage, shapely, rasterio, psycopg, psycopg_pool; print('DEPS_OK')"
 
 COPY app ./app
 COPY db ./db
+# Read-only built-in r-lidar/lidR seed fixtures (GPL-3) imported once into PostgreSQL on startup
 COPY data/raw ./data/raw
-
-# Pre-warm default MixedConifer (conifer) cache for fast first page load
-RUN python -c "from app.dependencies import get_forest_service; from app.schemas import ProcessRequest; b = get_forest_service().run_pipeline(ProcessRequest(dataset_id='mixed_conifer', biome='conifer', wood_density=0.45)); print('WARMED:', len(b.trees), 'trees')"
 
 EXPOSE 8000
 
