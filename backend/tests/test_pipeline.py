@@ -15,13 +15,19 @@ import rasterio
 from fastapi.testclient import TestClient
 from shapely.geometry import Polygon
 
+import app.dependencies as deps
 from app.config import PROCESSED_DATA_DIR, RAW_DATA_DIR
-from app.dependencies import get_forest_service, reset_dependencies
+from app.dependencies import (
+    get_artifact_repository,
+    get_dataset_repository,
+    get_forest_service,
+    reset_dependencies,
+)
 from app.main import app
 from app.pipeline.lidar_io import InvalidLidarDataError, ensure_ground_classification, load_and_clean_lidar
-from app.pipeline.orchestrator import run_forest_pipeline
 from app.pipeline.surface_models import build_dtm_dsm_chm
 from app.repositories.interfaces import SpatialDatabaseRepository
+from app.repositories.null_spatial_db_repo import NullSpatialDatabaseRepository
 from app.repositories.postgis_repo import build_crown_polygon_wkt, build_crown_polyhedral_wkt
 from app.schemas import (
     DatasetInfo,
@@ -31,6 +37,21 @@ from app.schemas import (
     SceneBundleResponse,
 )
 from app.services.forest_service import ForestPipelineService
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tests_from_live_postgis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent local .env DATABASE_URL from leaking test writes into live Supabase."""
+    monkeypatch.setattr(deps, "DATABASE_URL", "")
+    reset_dependencies()
+    app.dependency_overrides.clear()
+    yield
+    app.dependency_overrides.clear()
+    reset_dependencies()
+
+
+def _run_pipeline(req: ProcessRequest) -> SceneBundleResponse:
+    return get_forest_service().run_pipeline(req)
 
 
 def _write_synthetic_las(
@@ -73,7 +94,7 @@ def test_02_mixed_conifer_physical_lod_and_polygon_invariants() -> None:
         max_render_points=80_000,
         force_recompute=True,
     )
-    bundle = run_forest_pipeline(req)
+    bundle = _run_pipeline(req)
 
     dtm = np.asarray(bundle.surfaces.dtm, dtype=np.float64)
     dsm = np.asarray(bundle.surfaces.dsm, dtype=np.float64)
@@ -111,7 +132,7 @@ def test_03_megaplot_and_tropical_mode() -> None:
         max_render_points=80_000,
         force_recompute=True,
     )
-    bundle = run_forest_pipeline(req)
+    bundle = _run_pipeline(req)
     assert len(bundle.trees) > 300
     assert bundle.stand_summary.agb_ton_per_ha > 0.0
     assert all(t.lod.lod2_params.crown_shape == "ellipsoid" for t in bundle.trees)
@@ -122,9 +143,9 @@ def test_04_cache_and_export_isolation_by_digest_aud01() -> None:
     req_con = ProcessRequest(dataset_id="mixed_conifer", biome="conifer", wood_density=0.45)
     req_tro = ProcessRequest(dataset_id="mixed_conifer", biome="tropical", wood_density=0.60)
 
-    b_con = run_forest_pipeline(req_con)
-    b_tro = run_forest_pipeline(req_tro)
-    b_con_cached = run_forest_pipeline(req_con)  # cache hit after tropical run
+    b_con = _run_pipeline(req_con)
+    b_tro = _run_pipeline(req_tro)
+    b_con_cached = _run_pipeline(req_con)  # cache hit after tropical run
 
     assert b_con.exports.inventory_csv != b_tro.exports.inventory_csv
     assert b_con_cached.exports.inventory_csv == b_con.exports.inventory_csv
@@ -184,7 +205,7 @@ def test_06_auto_ground_classification_when_class2_missing() -> None:
     tmp_las = RAW_DATA_DIR / "pytest_unclassified.las"
     try:
         _write_synthetic_las(tmp_las, x, y, z, classification=cls)
-        bundle = run_forest_pipeline(
+        bundle = _run_pipeline(
             ProcessRequest(dataset_id="custom_pytest_unclassified", force_recompute=True)
         )
         assert bundle.stand_summary.tree_count >= 1
@@ -235,7 +256,7 @@ def test_08_zero_trees_high_threshold_edge_case_aud09() -> None:
     low_las = RAW_DATA_DIR / "pytest_low_scrub.las"
     try:
         _write_synthetic_las(low_las, x, y, z, classification=cls)
-        bundle = run_forest_pipeline(
+        bundle = _run_pipeline(
             ProcessRequest(
                 dataset_id="custom_pytest_low_scrub",
                 min_tree_height=12.0,
@@ -255,7 +276,7 @@ def test_08_zero_trees_high_threshold_edge_case_aud09() -> None:
 
 def test_09_export_path_traversal_rejected_aud06() -> None:
     client = TestClient(app)
-    r1 = client.get("/api/exports/mixed_conifer/..%2F..%2Frequirements.txt")
+    r1 = client.get("/api/exports/mixed_conifer/bad_digest/..%2F..%2Frequirements.txt")
     assert r1.status_code == 404
     r2 = client.get("/api/exports/mixed_conifer/bad_digest/../../requirements.txt")
     assert r2.status_code == 404
@@ -428,7 +449,7 @@ class _FakeSpatialDB(SpatialDatabaseRepository):
 
 
 def test_13_three_layer_file_store_postgis_endpoints_return_503() -> None:
-    reset_dependencies()
+    assert isinstance(deps.get_spatial_db_repository(), NullSpatialDatabaseRepository)
     client = TestClient(app)
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
@@ -445,8 +466,6 @@ def test_13_three_layer_file_store_postgis_endpoints_return_503() -> None:
 
 
 def test_14_postgis_wkt_builders_and_di_override() -> None:
-    from app.dependencies import get_artifact_repository, get_dataset_repository
-
     fake_db = _FakeSpatialDB()
     svc = ForestPipelineService(
         dataset_repo=get_dataset_repository(),

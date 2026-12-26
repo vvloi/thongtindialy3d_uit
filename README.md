@@ -56,10 +56,11 @@ Bộ hồ sơ tài liệu và minh chứng trong `docs/`:
 - [Báo cáo Audit 9 lỗ hổng & Gia cố Edge-case (Phase 2)](docs/QA_HARDENING_PLAN.md)
 - [Ảnh đề bài #15](docs/topic_15_requirement.png) · Thư mục 23 ảnh chụp kiểm định: [docs/qa_screenshots/](docs/qa_screenshots/)
 
-## Triển khai giao diện trên Vercel & Backend trên Azure Docker
+## Triển khai giao diện trên Vercel & Backend trên Azure Docker + Supabase PostGIS
 
 - **Frontend (Vercel):** Chọn `frontend` làm Root Directory, cấu hình `VITE_API_ORIGIN=https://forest-lidar-api.whitecoast-b60ef43a.malaysiawest.azurecontainerapps.io` (không có `/api`).
-- **Backend (Azure Container Apps — Docker):** Dùng [backend/Dockerfile](backend/Dockerfile) (Python 3.10 + `libexpat1`/`libgomp1` cho `rasterio`, copy `app/` và `db/`, tự làm ấm cache `MixedConifer`, mở cổng `8000`). Có thể đặt `LIDAR_DATA_DIR` tới volume bền vững và `DATABASE_URL` tới dịch vụ PostgreSQL/PostGIS.
+- **Backend (Azure Container Apps — Docker `:v2`):** Dùng [backend/Dockerfile](backend/Dockerfile) (Python 3.10 + `libexpat1`/`libgomp1` cho `rasterio`, copy `app/` và `db/`, tự làm ấm cache `MixedConifer`, mở cổng `8000`). Do gói *Azure for Students* chặn `az acr build` (`TasksOperationsNotAllowed`), image được build `linux/amd64` bằng **Podman trong WSL2** rồi đẩy lên Azure Container Registry (`forestlidaracrind`) và cập nhật Container App kèm secret `supabase-db-url` (`POSTGIS_POOL_MAX=2`).
+- **Database (Supabase PostGIS 3.3.7 — Session pooler IPv4 cổng `5432`):** Lưu trữ bền vững 4 bảng (`datasets`, `processing_runs`, `forest_tree`, `biomass_grid_cell`) kèm chỉ mục GiST (`Polygon` LoD 0 và `PolyhedralSurfaceZ` LoD 3). Đặt `DATABASE_URL` trong `backend/.env` (đã chặn ở `.gitignore` & `.dockerignore`) khi chạy cục bộ.
 
 ## Nguồn dữ liệu & Giấy phép (License)
 

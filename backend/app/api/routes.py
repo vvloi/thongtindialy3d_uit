@@ -76,20 +76,7 @@ def download_export_by_digest(
     filename: str,
     export_svc: ExportService = Depends(get_export_service),
 ) -> FileResponse:
-    result = export_svc.get_export(dataset_id=dataset_id, filename=filename, digest=digest)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Export file not found")
-    path, safe_fn, media_type = result
-    return FileResponse(path=str(path), filename=safe_fn, media_type=media_type)
-
-
-@router.get("/exports/{dataset_id}/{filename}")
-def download_export_legacy(
-    dataset_id: str,
-    filename: str,
-    export_svc: ExportService = Depends(get_export_service),
-) -> FileResponse:
-    result = export_svc.get_export(dataset_id=dataset_id, filename=filename, digest=None)
+    result = export_svc.get_export(dataset_id=dataset_id, digest=digest, filename=filename)
     if result is None:
         raise HTTPException(status_code=404, detail="Export file not found")
     path, safe_fn, media_type = result

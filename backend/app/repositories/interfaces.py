@@ -67,8 +67,8 @@ class ArtifactRepository(ABC):
     def resolve_export_file(
         self,
         dataset_id: str,
+        digest: str,
         filename: str,
-        digest: str | None = None,
     ) -> Path | None:
         raise NotImplementedError
 

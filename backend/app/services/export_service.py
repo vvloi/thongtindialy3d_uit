@@ -22,14 +22,14 @@ class ExportService:
     def get_export(
         self,
         dataset_id: str,
+        digest: str,
         filename: str,
-        digest: str | None = None,
     ) -> tuple[Path, str, str] | None:
         safe_fn = Path(filename).name
         resolved = self._artifact_repo.resolve_export_file(
             dataset_id=dataset_id,
-            filename=safe_fn,
             digest=digest,
+            filename=safe_fn,
         )
         if resolved is None:
             return None

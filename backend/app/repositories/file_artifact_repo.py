@@ -44,17 +44,14 @@ class FileArtifactRepository(ArtifactRepository):
     def resolve_export_file(
         self,
         dataset_id: str,
+        digest: str,
         filename: str,
-        digest: str | None = None,
     ) -> Path | None:
         base_dir = self._processed_dir.resolve()
         safe_ds = Path(dataset_id).name
+        safe_dig = Path(digest).name
         safe_fn = Path(filename).name
-        if digest is not None:
-            safe_dig = Path(digest).name
-            candidate = self._processed_dir / safe_ds / safe_dig / safe_fn
-        else:
-            candidate = self._processed_dir / safe_ds / safe_fn
+        candidate = self._processed_dir / safe_ds / safe_dig / safe_fn
 
         resolved = candidate.resolve()
         if not resolved.is_relative_to(base_dir) or not resolved.is_file():
